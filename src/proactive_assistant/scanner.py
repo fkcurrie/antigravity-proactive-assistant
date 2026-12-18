@@ -11,12 +11,14 @@ from proactive_assistant.connectors.gmail_imap import (
     GmailConfigError,
     list_draft_thread_ids,
     scan_account_threads,
+    scan_waiting_sent_threads,
 )
 from proactive_assistant.connectors.google_workspace import (
     WorkspaceAuthError,
     scan_drive_activity,
     scan_upcoming_calendar_events,
 )
+from proactive_assistant.connectors.local_files import scan_local_drop_folders
 from proactive_assistant.dispatcher import dispatch_action_item
 from proactive_assistant.filters.classifier import (
     ActionClassifier,
@@ -28,6 +30,8 @@ from proactive_assistant.filters.heuristics import (
     evaluate_calendar_event,
     evaluate_drive_activity,
     evaluate_email_thread,
+    evaluate_local_file,
+    evaluate_waiting_sent_thread,
     is_within_quiet_hours,
 )
 from proactive_assistant.filters.topics import resolve_topic_slug
@@ -88,13 +92,19 @@ def run_scan_cycle(
 ) -> ScanSummary:
     """Execute one complete two-stage proactive scan across enabled sources."""
     started_at = datetime.now(UTC)
-    active_sources = sources or {"email", "drive", "calendar"}
-    scanned_counts: dict[str, int] = {"email": 0, "drive": 0, "calendar": 0}
+    active_sources = sources or {"email", "drive", "calendar", "local_file"}
+    scanned_counts: dict[str, int] = {
+        "email": 0,
+        "waiting_sent": 0,
+        "drive": 0,
+        "calendar": 0,
+        "local_file": 0,
+    }
     errors: list[str] = []
     candidates: list[ActionItem] = []
     skipped_filtered = 0
 
-    # 1. Scan configured Gmail/Workspace IMAP accounts
+    # 1. Scan configured Gmail/Workspace IMAP accounts (INBOX + stale waiting-on-reply sent threads)
     if "email" in active_sources and cfg.email.enabled:
         for acc in cfg.email.accounts:
             if not acc.enabled:
@@ -105,6 +115,7 @@ def run_scan_cycle(
                     existing_drafts = list_draft_thread_ids(acc, cfg)
                 threads = scan_account_threads(acc, cfg)
                 scanned_counts["email"] += len(threads)
+                inbox_thread_ids = {t.thread_id_hex.lower() for t in threads}
                 for thr in threads:
                     decision = evaluate_email_thread(
                         thr, cfg, existing_draft_thread_ids=existing_drafts
@@ -113,6 +124,20 @@ def run_scan_cycle(
                         candidates.append(decision.item)
                     else:
                         skipped_filtered += 1
+
+                if cfg.email.scan_waiting_sent:
+                    waiting_threads = scan_waiting_sent_threads(acc, cfg)
+                    scanned_counts["waiting_sent"] += len(waiting_threads)
+                    for w_thr in waiting_threads:
+                        if w_thr.thread_id_hex.lower() in inbox_thread_ids:
+                            continue
+                        w_dec = evaluate_waiting_sent_thread(
+                            w_thr, cfg, existing_draft_thread_ids=existing_drafts
+                        )
+                        if w_dec.keep and w_dec.item is not None:
+                            candidates.append(w_dec.item)
+                        else:
+                            skipped_filtered += 1
             except GmailConfigError as exc:
                 errors.append(f"email[{acc.email}]: {exc}")
             except Exception as exc:
@@ -153,6 +178,20 @@ def run_scan_cycle(
             errors.append(f"calendar: {exc}")
         except Exception as exc:
             errors.append(f"calendar: {type(exc).__name__}: {exc}")
+
+    # 3b. Scan opt-in local drop folders (PDFs, invoices, permits, text notes)
+    if "local_file" in active_sources and cfg.local_drop.enabled:
+        try:
+            local_files = scan_local_drop_folders(cfg)
+            scanned_counts["local_file"] = len(local_files)
+            for lf in local_files:
+                l_dec = evaluate_local_file(lf, cfg)
+                if l_dec.keep and l_dec.item is not None:
+                    candidates.append(l_dec.item)
+                else:
+                    skipped_filtered += 1
+        except Exception as exc:
+            errors.append(f"local_file: {type(exc).__name__}: {exc}")
 
     # 4. Cross-account dedupe & SQLite fingerprint pre-check (never re-classify seen items)
     deduped_candidates = _dedupe_cross_account_items(candidates, cfg)

@@ -1,15 +1,16 @@
 # Proactive Assistant — Antigravity Plugin
 
-A local-first **Google Antigravity** plugin, background sidecar scanner, and strictly read-and-draft MCP server that monitors your **Gmail**, **Google Drive / Docs / Sheets**, and **Google Calendar** in the background, performs bounded deep research, and prepares **threaded Gmail reply drafts** and **meeting prep briefs** inside tagged Antigravity conversations — **never sending email or mutating external files automatically**.
+A local-first **Google Antigravity** plugin, background sidecar scanner, and strictly read-and-draft MCP server that monitors your **Gmail** (INBOX + stale "waiting-on-reply" sent threads), **Google Drive / Docs / Sheets / PDFs** (including meeting notes, OCR fallback, and a `Proactive Inbox` drop folder), **Google Calendar** (primary + shared/subscribed calendars), and optional **local drop folders** in the background, performs bounded deep research, and prepares **threaded Gmail reply drafts** and **prep briefs** inside topic-grouped Antigravity conversations — **never sending email or mutating external files automatically**.
 
 ```mermaid
 flowchart LR
-    G["Gmail IMAP (Multi-Account)<br/>Read-Only + Draft-Only"] --> S["Proactive Scanner Sidecar<br/>(SQLite WAL + Rate Limits)"]
-    D["Google Drive / Docs / Sheets<br/>Read-Only Comments & Edits"] --> S
-    C["Google Calendar<br/>Read-Only Prep Window"] --> S
+    G["Gmail IMAP (Multi-Account)<br/>INBOX + Waiting-on-Reply Sent"] --> S["Proactive Scanner Sidecar<br/>(SQLite WAL + Rate Limits)"]
+    D["Google Drive / Docs / PDFs<br/>Comments, Meeting Notes & Drop Folder"] --> S
+    C["Google Calendar (Multi-Calendar)<br/>Primary + Subscribed Prep Window"] --> S
+    L["Local Drop Folder (Opt-In)<br/>PDFs / Scanned Docs (OCR)"] --> S
     S --> F1["Stage 1: Deterministic Filters<br/>(Draft Guard, Noise, OTP, Quiet Hours)"]
     F1 --> F2["Stage 2: Zero-Tool Gemini 4<br/>Structured-JSON Pre-Classifier"]
-    F2 -->|"Actionable only"| AGY["Tagged Antigravity Conversation<br/>(proactive-assistant_hub MCP + search_web)"]
+    F2 -->|"Actionable only"| AGY["Topic-Grouped Antigravity Conversation<br/>(proactive-assistant_hub MCP + search_web)"]
     AGY --> DR["Staged Threaded Gmail Draft<br/>+ Research / Prep Briefing"]
     H["PreToolUse Safety Hook<br/>(safety_guard.py)"] -.->|"Hard-blocks sends/deletes/shares"| AGY
 ```
@@ -22,6 +23,11 @@ Official Google Workspace plugins (`gmail`, `gdrive`, `gdocs`, `gsheets`, `gcale
 - **Two-stage noise elimination**:
   1. **Deterministic Stage 1**: Skips self-replied threads, threads where you already started a draft (`[Gmail]/Drafts` collision guard), `List-Unsubscribe`/auto-submitted mail, OTPs, configurable subject/sender regexes, self-only Drive edits, and all-day/declined/solo Calendar blocks.
   2. **Zero-Tool Gemini 4 Stage 2** (optional): Structured-JSON batch triage (`gemini-4-argon` with `gemini-4-neon` fallback, wrapped in per-run random-nonce XML delimiters) filters out routine FYIs, acknowledgements, and cold outreach before spawning a full conversation.
+- **Four zero-extra-account proactive workflows**:
+  - **Stale "Waiting-on-Reply" follow-ups**: Scans sent threads (default 3–14 days old) where the counterparty hasn't replied, skips Calendar RSVPs and polite closings via Stage 1 + Stage 2 Gemini 4, and stages concise nudge drafts.
+  - **Post-meeting notes & action extraction**: Automatically detects Google Meet / Gemini notes Docs in Drive (even when self-owned) and extracts decisions, action items, owners, and follow-up drafts.
+  - **Multi-calendar discovery**: Auto-discovers visible subscribed/shared Google Calendars (filtering out holidays, birthdays/contacts, and week numbers).
+  - **Native PDF + scanned OCR & Drop Folders**: Reads PDFs inside `get_drive_file_content` via `pdftotext`/`pypdf` with automatic `tesseract` OCR fallback for scanned documents, watches a Drive **`Proactive Inbox`** folder, and supports an opt-in local drop folder (`~/Documents/Proactive-Inbox`).
 - **Topic-grouped & thread-continuous sidebar**:
   - Conversations are automatically sorted into collapsible Antigravity sidebar topic groups (`conversationGroupId`: `work-projects`, `finance-bills`, `home-personal`, `meetings-prep`, `general` — fully customisable via `scanner.topics` in `config.yaml`).
   - **One living conversation per email thread or Drive document**: when a follow-up reply or new comment arrives on a tracked thread, the scanner continues the existing unarchived conversation via `agentapi send-message` instead of creating duplicate chats.
@@ -125,8 +131,11 @@ User configuration lives at `~/.config/agy-proactive-assistant/config.yaml` (`06
 - `scanner.quiet_hours_start` / `quiet_hours_end` (default `23`–`7` local time)
 - `scanner.continue_existing_thread` (default `true`) & `scanner.assign_topic_group` (default `true`)
 - `scanner.topics` (custom topic slugs with keyword, sender-domain, or source rules; also passed to the Gemini 4 pre-classifier)
-- `email.skip_if_draft_exists` (default `true`) & `email.deduplicate_across_accounts` (default `true`)
+- `email.skip_if_draft_exists` (default `true`), `email.deduplicate_across_accounts` (default `true`), & `email.scan_waiting_sent` (default `true`, `waiting_min_days: 3`, `waiting_max_days: 14`)
 - `email.ignore_subject_patterns` & `email.ignore_sender_patterns` (custom regex ignore lists)
+- `google_workspace.drive.scan_meeting_notes` (default `true`) & `drop_folder_names` (default `["Proactive Inbox"]`)
+- `google_workspace.calendar.include_subscribed_calendars` (default `true`) & `calendar_ids`
+- `local_drop.enabled` (default `false` — opt-in local folder watcher for `~/Documents/Proactive-Inbox`, supports PDF + optional `pdftotext`/`pdftoppm`/`tesseract` OCR)
 - `classifier.backend`: `"gemini_api"` (default), `"vertex"`, or `classifier.enabled: false`
 
 ## Development & Testing

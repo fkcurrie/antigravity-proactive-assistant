@@ -78,7 +78,7 @@ def list_pending_items(
 
     Args:
         status: Filter by status ("all", "new", "dispatched", "drafted", "done", "dismissed", "skipped").
-        source: Filter by source ("all", "email", "drive", "calendar").
+        source: Filter by source ("all", "email", "drive", "calendar", "local_file").
         topic: Filter by topic group slug (e.g. "all", "work-projects", "finance-bills", "home-personal", "meetings-prep", "general").
         limit: Maximum number of rows to return (1-100).
     """
@@ -258,7 +258,7 @@ def search_drive_files(query: str, limit: int = 15) -> str:
 
 @mcp.tool()
 def get_drive_file_content(file_id: str, max_chars: int = 16000) -> str:
-    """Export and read text content of a Google Doc, Sheet (CSV), Slides deck, or text file (read-only)."""
+    """Export and read text content of a Google Doc, Sheet (CSV), Slides deck, PDF (with OCR fallback), or text file (read-only)."""
     try:
         cfg, _ = _get_cfg_and_store()
         data = _get_drive_file_content(cfg, file_id, max_chars=max(500, min(max_chars, 40000)))
@@ -280,7 +280,7 @@ def list_drive_comments(file_id: str, include_resolved: bool = False) -> str:
 
 @mcp.tool()
 def list_upcoming_events(lookahead_hours: int = 48) -> str:
-    """List upcoming Google Calendar events within the lookahead window (read-only)."""
+    """List upcoming Google Calendar events across primary and configured/subscribed calendars within the lookahead window (read-only)."""
     try:
         cfg, _ = _get_cfg_and_store()
         events = scan_upcoming_calendar_events(cfg, lookahead_hours=max(1, min(lookahead_hours, 168)))

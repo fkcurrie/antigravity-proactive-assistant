@@ -33,7 +33,16 @@ def build_proactive_prompt(item: ActionItem, item_id: int) -> str:
     }
     payload_json = json.dumps(payload, indent=2, ensure_ascii=False)
 
-    if item.source == SourceKind.EMAIL:
+    if item.source == SourceKind.EMAIL and item.context.get("followup_mode"):
+        source_workflow = (
+            "1. Call `get_email_thread` (and targeted `search_mail` in case the recipient replied on another thread) "
+            "to confirm the counterparty still owes a reply, quote, deliverable, or confirmation.\n"
+            "2. If a follow-up is genuinely warranted, craft a brief, warm, low-pressure follow-up nudge "
+            "re-asking the specific open question concisely, and stage it ONLY as a threaded draft via `stage_gmail_draft`.\n"
+            "3. If the thread is already resolved or no reply was actually expected, call `update_item_status` with `status='dismissed'`.\n"
+            "4. Otherwise call `update_item_status` with `status='drafted'` and the draft URL, and display the complete email (`To`, `Cc`, `Subject`, full body) plus clickable Gmail link."
+        )
+    elif item.source == SourceKind.EMAIL:
         source_workflow = (
             "1. Call `get_email_thread` (and targeted `search_mail` / `search_drive_files` as needed) to read the full context.\n"
             "2. Run web research if facts, specs, pricing, policy terms, or options need verification.\n"
@@ -42,18 +51,35 @@ def build_proactive_prompt(item: ActionItem, item_id: int) -> str:
             "4. Call `update_item_status` with `status='drafted'` and the draft URL/reference.\n"
             "5. Present the complete email (`To`, `Cc`, `Subject`, full body), clickable Gmail link, and a concise summary of your research for user review."
         )
+    elif item.source == SourceKind.DRIVE and item.context.get("trigger_reason") == "meeting_notes_action_extraction":
+        source_workflow = (
+            "1. Call `get_drive_file_content` to read the meeting notes or transcript in full.\n"
+            "2. Extract concrete decisions, open questions, and action items (owners, deliverables, deadlines), "
+            "and cross-check related Gmail threads via `search_mail`.\n"
+            "3. If an external follow-up recap or task-confirmation email would save time, stage a threaded draft via `stage_gmail_draft` (never auto-send).\n"
+            "4. Call `update_item_status` with `status='drafted'` and a concise summary.\n"
+            "5. Present a structured **Post-Meeting Action Summary** (Decisions, Action Items, Open Questions, Links, and any staged draft in full)."
+        )
     elif item.source == SourceKind.DRIVE:
         source_workflow = (
-            "1. Call `get_drive_file_content` and `list_drive_comments` to read the document and open comments.\n"
+            "1. Call `get_drive_file_content` (supports Docs, Sheets, Slides, text files, and PDFs with OCR fallback) and `list_drive_comments` to read the document and open comments.\n"
             "2. Cross-check related email threads via `search_mail` and run any supporting web research.\n"
-            "3. Prepare suggested comment replies, document edits, or follow-up points — and stage a Gmail draft via `stage_gmail_draft` if an email follow-up makes sense.\n"
+            "3. Prepare suggested comment replies, key extracted figures/clauses/deadlines, or follow-up points — and stage a Gmail draft via `stage_gmail_draft` if an email follow-up makes sense.\n"
             "4. Call `update_item_status` with `status='drafted'` and a brief summary note.\n"
             "5. Present a crisp briefing with the Drive link, key findings, and exact proposed responses for user approval (do NOT modify Drive permissions or post live comments)."
+        )
+    elif item.source == SourceKind.LOCAL_FILE:
+        source_workflow = (
+            "1. Inspect the pre-extracted document text already included inside the fenced data block (and via `get_item_details` — zero shell commands).\n"
+            "2. Extract key amounts, dates, clauses, obligations, and anomalies, and cross-check related Gmail threads (`search_mail`) or Drive files (`search_drive_files`).\n"
+            "3. If a vendor, broker, or contact follow-up email is warranted, stage a threaded draft via `stage_gmail_draft` (never auto-send).\n"
+            "4. Call `update_item_status` with `status='drafted'` and a concise summary.\n"
+            "5. Present a clear **Document Analysis & Action Brief** citing the local file path, key extracted figures/deadlines, and any staged draft in full."
         )
     else:
         source_workflow = (
             "1. Inspect the upcoming event details, cross-check recent email threads with the attendees via `search_mail`, "
-            "and read any attached or related Drive docs via `search_drive_files` / `get_drive_file_content`.\n"
+            "and read any attached or related Drive docs/PDFs via `search_drive_files` / `get_drive_file_content`.\n"
             "2. Run targeted background research on participants, agenda topics, or open decisions.\n"
             "3. If a pre-meeting confirmation or agenda reply would help, stage a threaded Gmail draft via `stage_gmail_draft`.\n"
             "4. Call `update_item_status` with `status='drafted'` and record what was prepared.\n"

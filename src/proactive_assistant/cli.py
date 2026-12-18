@@ -464,7 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.set_defaults(func=cmd_auth_google)
 
     p_scan = sub.add_parser("scan", help="Run a single proactive scan cycle")
-    p_scan.add_argument("--source", choices=["all", "email", "drive", "calendar"], default="all")
+    p_scan.add_argument("--source", choices=["all", "email", "drive", "calendar", "local_file"], default="all")
     p_scan.add_argument("--dry-run", action="store_true", help="Preview actionable items without mutating DB or dispatching")
     p_scan.add_argument("--no-dispatch", action="store_true", help="Record items in DB without launching conversations")
     p_scan.add_argument("--seed", action="store_true", help="Mark current backlog items seen (skipped) without dispatching")
@@ -488,7 +488,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_queue = sub.add_parser("queue", help="Inspect tracked proactive action items")
     p_queue.add_argument("--status", default="all", choices=["all", "new", "dispatched", "drafted", "done", "dismissed", "skipped"])
-    p_queue.add_argument("--source", default="all", choices=["all", "email", "drive", "calendar"])
+    p_queue.add_argument("--source", default="all", choices=["all", "email", "drive", "calendar", "local_file"])
     p_queue.add_argument("--topic", default="all", help="Filter by topic group slug (e.g. work-projects, finance-bills, all)")
     p_queue.add_argument("--limit", type=int, default=30)
     p_queue.add_argument("--json", action="store_true")

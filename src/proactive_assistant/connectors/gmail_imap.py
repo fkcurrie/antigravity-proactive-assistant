@@ -64,7 +64,7 @@ def decode_mime_header(value: str | None) -> str:
 
 
 def collapse_header(value: str) -> str:
-    """Collapse folded RFC 5322 header newlines so Python EmailMessage accepts them cleanly."""
+    """Collapse folded RFC 5322 header newlines so Python 3.13 EmailMessage accepts them."""
     return " ".join(value.split())
 
 
@@ -163,7 +163,7 @@ def gmail_thread_url(account_email: str, thread_id_dec: str) -> tuple[str, str]:
 
 
 def discover_special_folders(conn: imaplib.IMAP4_SSL) -> dict[str, str]:
-    """Dynamically locate Gmail special-use folders (handles localised names like [Gmail]/Bin)."""
+    """Dynamically locate Gmail special-use folders (handles British English [Gmail]/Bin, etc.)."""
     special: dict[str, str] = {}
     status, lines = conn.list()
     if status != "OK" or not lines:
@@ -218,6 +218,7 @@ def _parse_date_iso(raw_date: str | None) -> str:
 def _fetch_message_summary(
     conn: imaplib.IMAP4_SSL, uid: str, size_bytes: int
 ) -> EmailMessageSummary | None:
+    # Size-gate oversized messages (e.g., multi-MB architectural PDFs) to headers + part 1
     if size_bytes > MAX_FULL_FETCH_BYTES:
         typ, data = conn.uid("FETCH", uid, "(BODY.PEEK[HEADER] BODY.PEEK[1])")
         if typ != "OK" or not data:
@@ -299,10 +300,13 @@ def scan_account_threads(
         recent_uids = uids[-(limit * 4) :]
         uid_set = ",".join(recent_uids)
 
-        typ, meta_rows = conn.uid("FETCH", uid_set, "(UID X-GM-THRID RFC822.SIZE X-GM-LABELS)")
+        typ, meta_rows = conn.uid(
+            "FETCH", uid_set, "(UID X-GM-THRID RFC822.SIZE X-GM-LABELS)"
+        )
         if typ != "OK" or not meta_rows:
             return []
 
+        # Group UIDs by X-GM-THRID and pick the latest UID per thread
         threads: dict[str, list[tuple[int, int, list[str]]]] = {}
         for row in meta_rows:
             raw_line = row[0] if isinstance(row, tuple) else row
@@ -317,9 +321,14 @@ def scan_account_threads(
             m_size = SIZE_RE.search(raw_line)
             size_b = int(m_size.group(1)) if m_size else 0
             m_lbl = LABELS_RE.search(raw_line)
-            labels = m_lbl.group(1).decode("utf-8", errors="replace").split() if m_lbl else []
+            labels = (
+                m_lbl.group(1).decode("utf-8", errors="replace").split()
+                if m_lbl
+                else []
+            )
             threads.setdefault(thr_dec, []).append((uid_int, size_b, labels))
 
+        # Order threads newest-first by highest UID
         ordered_threads = sorted(
             threads.items(),
             key=lambda kv: max(u for u, _, _ in kv[1]),
@@ -358,7 +367,7 @@ def get_thread_messages(
     cfg: AppConfig,
     thread_id_hex: str,
     *,
-    max_messages: int = 6,
+    max_messages: int = 12,
 ) -> dict[str, Any]:
     """Read-only fetch of messages in a Gmail thread (across All Mail) for deep research."""
     thr_dec = str(int(thread_id_hex, 16)) if not thread_id_hex.isdigit() else thread_id_hex
@@ -411,7 +420,7 @@ def search_account_mail(
     cfg: AppConfig,
     raw_query: str,
     *,
-    limit: int = 8,
+    limit: int = 15,
 ) -> list[dict[str, Any]]:
     """Read-only Gmail X-GM-RAW search across All Mail for research & cross-referencing."""
     conn = _open_imap(account, cfg)
@@ -522,6 +531,106 @@ def stage_reply_draft(
             "in_reply_to": draft_msg.get("In-Reply-To", ""),
             "gmail_url": gmail_url,
         }
+    finally:
+        _safe_close(conn)
+
+
+def scan_waiting_sent_threads(
+    account: EmailAccountConfig,
+    cfg: AppConfig,
+    *,
+    max_threads: int | None = None,
+) -> list[EmailThreadSnapshot]:
+    """Read-only scan of sent threads awaiting a counterparty reply (latest message in All Mail is still self)."""
+    if not cfg.email.scan_waiting_sent:
+        return []
+    own_emails = cfg.user_identity.own_emails_lower()
+    own_emails.add(account.email.strip().lower())
+
+    conn = _open_imap(account, cfg)
+    try:
+        special = discover_special_folders(conn)
+        folder = special.get(r"\All", "[Gmail]/All Mail")
+        typ, _ = conn.select(f'"{folder}"', readonly=True)
+        if typ != "OK":
+            return []
+
+        raw_q = (
+            f"in:sent older_than:{cfg.email.waiting_min_days}d "
+            f"newer_than:{cfg.email.waiting_max_days}d -in:drafts -in:chats"
+        )
+        typ, search_data = conn.uid("SEARCH", "X-GM-RAW", f'"{raw_q}"')
+        if typ != "OK" or not search_data or not search_data[0]:
+            return []
+
+        limit = max_threads or cfg.email.max_waiting_threads_per_account
+        sent_uids = search_data[0].decode("ascii", errors="ignore").split()[-(limit * 3) :]
+        if not sent_uids:
+            return []
+
+        typ, meta_rows = conn.uid("FETCH", ",".join(sent_uids), "(UID X-GM-THRID)")
+        if typ != "OK" or not meta_rows:
+            return []
+
+        # Collect distinct thread IDs ordered newest-first
+        thr_latest_sent: dict[str, int] = {}
+        for row in meta_rows:
+            line = row[0] if isinstance(row, tuple) else row
+            if not isinstance(line, bytes):
+                continue
+            mu = UID_RE.search(line)
+            mt = THRID_RE.search(line)
+            if mu and mt:
+                thr_dec = mt.group(1).decode("ascii")
+                uid_int = int(mu.group(1))
+                if uid_int > thr_latest_sent.get(thr_dec, 0):
+                    thr_latest_sent[thr_dec] = uid_int
+
+        ordered_thrs = sorted(thr_latest_sent.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+        snapshots: list[EmailThreadSnapshot] = []
+
+        for thr_dec, _ in ordered_thrs:
+            # Fetch ALL UIDs in this thread across All Mail to verify nobody replied after us
+            typ, thr_data = conn.uid("SEARCH", "X-GM-THRID", thr_dec)
+            if typ != "OK" or not thr_data or not thr_data[0]:
+                continue
+            all_uids = [int(u) for u in thr_data[0].decode("ascii", errors="ignore").split() if u.isdigit()]
+            if not all_uids:
+                continue
+            all_uids.sort()
+            latest_uid = str(all_uids[-1])
+
+            typ, sz_rows = conn.uid("FETCH", latest_uid, "(RFC822.SIZE)")
+            size_b = 0
+            if typ == "OK" and sz_rows:
+                first_line = sz_rows[0][0] if isinstance(sz_rows[0], tuple) else sz_rows[0]
+                if isinstance(first_line, bytes):
+                    ms = SIZE_RE.search(first_line)
+                    size_b = int(ms.group(1)) if ms else 0
+
+            summary = _fetch_message_summary(conn, latest_uid, size_b)
+            if summary is None:
+                continue
+            # Only a waiting thread if the absolute latest message in the thread is STILL from us
+            if summary.sender_email.strip().lower() not in own_emails:
+                continue
+
+            hex_id, url = gmail_thread_url(account.email, thr_dec)
+            snapshots.append(
+                EmailThreadSnapshot(
+                    account_name=account.name,
+                    account_email=account.email,
+                    thread_id_dec=thr_dec,
+                    thread_id_hex=hex_id,
+                    gmail_url=url,
+                    subject=summary.subject,
+                    participants=[summary.sender_email],
+                    latest_message=summary,
+                    message_count=len(all_uids),
+                    labels=[],
+                )
+            )
+        return snapshots
     finally:
         _safe_close(conn)
 

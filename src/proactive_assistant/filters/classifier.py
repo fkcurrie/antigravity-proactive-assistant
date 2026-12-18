@@ -44,10 +44,18 @@ DECISION CALIBRATION (BE SELECTIVE — HIGH SIGNAL ONLY):
   * EMAIL: A real human (vendor, contractor, colleague, client, school, family, etc.)
     asked a question, awaits a reply/decision/confirmation, or sent an actionable
     invoice/quote/contract/security alert requiring follow-up.
+  * WAITING FOLLOW-UP (`followup_mode=true`): The user sent the last email several days ago and
+    received no reply. Set should_dispatch=true ONLY if the user clearly asked a concrete question,
+    requested a quote/document/schedule/confirmation, or awaits a deliverable. Set
+    should_dispatch=false for polite closings ("Thanks!", "Sounds good", "Got it"), FYIs, or
+    one-way forwards where no reply was expected.
   * DRIVE: A collaborator left an unresolved question or @mention expecting input,
-    or shared a substantive working document that needs review/response.
-  * CALENDAR: An upcoming meeting with external participants or a substantive agenda where
-    pulling related emails/docs and preparing questions/briefing notes is valuable.
+    shared a substantive working document, generated post-meeting notes (`meeting_notes_action_extraction`)
+    needing action-item extraction, or placed a document/PDF into the Drive drop folder (`drive_drop_folder_document`).
+  * LOCAL_FILE: A newly dropped PDF/document in an opt-in local inbox folder (invoice, permit,
+    quote, contract) needing extraction, review, or follow-up.
+  * CALENDAR: An upcoming meeting (on primary or shared calendars) with external participants or a
+    substantive agenda where pulling related emails/docs and preparing questions/briefing notes is valuable.
 - Set should_dispatch=false for:
   * Automated status digests, bot reports, cold sales outreach, newsletters, marketing,
     routine statements with no overdue/failed payment, shipping notices with no issue,
@@ -98,6 +106,9 @@ def serialize_candidates_for_prompt(items: list[ActionItem], nonce: str) -> str:
             for k, v in ctx.items()
             if k
             in {
+                "followup_mode",
+                "days_since_sent",
+                "recipients",
                 "sender",
                 "sender_email",
                 "to",
@@ -114,6 +125,9 @@ def serialize_candidates_for_prompt(items: list[ActionItem], nonce: str) -> str:
                 "last_modifying_user_name",
                 "last_modifying_user_email",
                 "unresolved_comments",
+                "extracted_text_preview",
+                "extracted_text",
+                "calendar_name",
                 "summary",
                 "start_iso",
                 "location",

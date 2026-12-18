@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "proactive-assistant",
   "displayName": "Proactive Assistant",
-  "version": "1.1.0",
-  "description": "Local-first background sidecar and read/draft MCP toolkit that scans Gmail, Google Drive/Docs/Sheets, and Google Calendar, runs bounded deep research, and stages threaded reply drafts and meeting prep briefs in tagged Antigravity conversations — never auto-sending.",
+  "version": "1.2.0",
+  "description": "Local-first background sidecar and read/draft MCP toolkit that scans Gmail (including stale waiting-on-reply sent threads), Google Drive/Docs/Sheets/PDFs (with OCR fallback and meeting-notes extraction), multi-calendar Google Calendar, and opt-in drop folders — staging reply drafts and prep briefs in topic-grouped Antigravity conversations without auto-sending.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Frank Currie",

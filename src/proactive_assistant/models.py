@@ -1,4 +1,4 @@
-"""Typed domain models for proactive action items, source snapshots, and scan telemetry."""
+"""Typed domain models for proactive action items, snapshots, and scan telemetry."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ class SourceKind(StrEnum):
     EMAIL = "email"
     DRIVE = "drive"
     CALENDAR = "calendar"
+    LOCAL_FILE = "local_file"
 
 
 class Priority(StrEnum):
@@ -85,6 +86,17 @@ class DriveActivityItem(BaseModel):
     owners: list[str] = Field(default_factory=list)
     unresolved_comments: list[DriveCommentInfo] = Field(default_factory=list)
     trigger_reason: str = ""
+    extracted_text: str = ""
+    used_ocr: bool = False
+
+
+class LocalFileItem(BaseModel):
+    path: str
+    name: str
+    size_bytes: int
+    modified_iso: str
+    content_preview: str = ""
+    used_ocr: bool = False
 
 
 class CalendarAttendee(BaseModel):
@@ -98,6 +110,7 @@ class CalendarAttendee(BaseModel):
 class CalendarPrepItem(BaseModel):
     event_id: str
     calendar_id: str = "primary"
+    calendar_name: str = ""
     summary: str
     start_iso: str
     end_iso: str

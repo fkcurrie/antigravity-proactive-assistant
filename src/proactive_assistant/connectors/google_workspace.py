@@ -22,6 +22,7 @@ from proactive_assistant.models import (
     DriveActivityItem,
     DriveCommentInfo,
 )
+from proactive_assistant.pdf_extract import extract_pdf_text_from_bytes
 
 os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 
@@ -40,6 +41,7 @@ GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 GOOGLE_SHEET_MIME = "application/vnd.google-apps.spreadsheet"
 GOOGLE_SLIDES_MIME = "application/vnd.google-apps.presentation"
 GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
+PDF_MIME = "application/pdf"
 
 
 class WorkspaceAuthError(RuntimeError):
@@ -102,18 +104,16 @@ def start_headless_oauth(
     if not secret_path.exists():
         raise WorkspaceAuthError(
             f"OAuth client secret not found at {secret_path}. "
-            "Download a Google Cloud Desktop OAuth client JSON and pass --client-secret."
+            "Place a Google Cloud Desktop OAuth client JSON there or pass --client-secret."
         )
     flow = InstalledAppFlow.from_client_secrets_file(str(secret_path), READONLY_SCOPES)
     flow.redirect_uri = HEADLESS_REDIRECT_URI
-    kwargs: dict[str, Any] = {
-        "access_type": "offline",
-        "prompt": "consent",
-        "include_granted_scopes": "true",
-    }
-    if cfg.google_workspace.account_email:
-        kwargs["login_hint"] = cfg.google_workspace.account_email
-    auth_url, state = flow.authorization_url(**kwargs)
+    auth_url, state = flow.authorization_url(
+        access_type="offline",
+        prompt="consent",
+        include_granted_scopes="true",
+        login_hint=cfg.google_workspace.account_email,
+    )
     pending = {
         "expected_email": cfg.google_workspace.account_email,
         "state": state,
@@ -191,18 +191,49 @@ def run_oauth_flow(
     return token_path
 
 
+def _resolve_drop_folder_ids(service: Any, cfg: AppConfig) -> set[str]:
+    """Resolve explicit drop_folder_ids plus any Drive folders matching drop_folder_names."""
+    ids: set[str] = {fid.strip() for fid in cfg.google_workspace.drive.drop_folder_ids if fid.strip()}
+    for name in cfg.google_workspace.drive.drop_folder_names:
+        clean = name.strip().replace("'", "\\'")
+        if not clean:
+            continue
+        try:
+            resp = (
+                service.files()
+                .list(
+                    q=f"trashed = false and mimeType = '{GOOGLE_FOLDER_MIME}' and name = '{clean}'",
+                    pageSize=5,
+                    fields="files(id)",
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            for f in resp.get("files", []):
+                if f.get("id"):
+                    ids.add(f["id"])
+        except Exception:
+            continue
+    return ids
+
+
 def scan_drive_activity(cfg: AppConfig) -> list[DriveActivityItem]:
-    """Read-only scan of recently modified/shared Drive files and their unresolved comments."""
+    """Read-only scan of recently modified/shared Drive files, meeting notes, drop folders, and comments."""
     creds = load_readonly_credentials(cfg)
     service = build("drive", "v3", credentials=creds, cache_discovery=False)
 
     cutoff = (datetime.now(UTC) - timedelta(hours=cfg.google_workspace.drive.lookback_hours)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
-    query = (
-        f"trashed = false and mimeType != '{GOOGLE_FOLDER_MIME}' "
-        f"and (modifiedTime > '{cutoff}' or sharedWithMe = true)"
-    )
+    drop_folder_ids = _resolve_drop_folder_ids(service, cfg)
+
+    q_parts = [
+        "trashed = false",
+        f"mimeType != '{GOOGLE_FOLDER_MIME}'",
+        f"(modifiedTime > '{cutoff}' or sharedWithMe = true)",
+    ]
+    query = " and ".join(q_parts)
 
     resp = (
         service.files()
@@ -211,7 +242,7 @@ def scan_drive_activity(cfg: AppConfig) -> list[DriveActivityItem]:
             pageSize=cfg.google_workspace.drive.max_files,
             orderBy="modifiedTime desc",
             fields=(
-                "files(id,name,mimeType,webViewLink,modifiedTime,sharedWithMeTime,"
+                "files(id,name,mimeType,webViewLink,modifiedTime,sharedWithMeTime,size,"
                 "parents,lastModifyingUser(displayName,emailAddress),owners(emailAddress))"
             ),
             includeItemsFromAllDrives=True,
@@ -220,10 +251,39 @@ def scan_drive_activity(cfg: AppConfig) -> list[DriveActivityItem]:
         .execute()
     )
 
+    files_by_id: dict[str, dict[str, Any]] = {f["id"]: f for f in resp.get("files", []) if f.get("id")}
+
+    # Also explicitly list recent items inside configured/auto-discovered drop folders
+    for folder_id in drop_folder_ids:
+        try:
+            df_resp = (
+                service.files()
+                .list(
+                    q=(
+                        f"trashed = false and '{folder_id}' in parents "
+                        f"and mimeType != '{GOOGLE_FOLDER_MIME}' and modifiedTime > '{cutoff}'"
+                    ),
+                    pageSize=15,
+                    orderBy="modifiedTime desc",
+                    fields=(
+                        "files(id,name,mimeType,webViewLink,modifiedTime,sharedWithMeTime,size,"
+                        "parents,lastModifyingUser(displayName,emailAddress),owners(emailAddress))"
+                    ),
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            for f in df_resp.get("files", []):
+                if f.get("id"):
+                    files_by_id[f["id"]] = f
+        except Exception:
+            continue
+
     ignored_folders = set(cfg.google_workspace.drive.ignored_folder_ids)
     items: list[DriveActivityItem] = []
 
-    for f in resp.get("files", []):
+    for f in files_by_id.values():
         parents = set(f.get("parents") or [])
         if ignored_folders and parents.intersection(ignored_folders):
             continue
@@ -235,7 +295,13 @@ def scan_drive_activity(cfg: AppConfig) -> list[DriveActivityItem]:
 
         last_user = f.get("lastModifyingUser") or {}
         owners = [o.get("emailAddress", "") for o in (f.get("owners") or []) if o.get("emailAddress")]
-        trigger = "shared_with_me" if (shared_time and shared_time >= cutoff) else "modified"
+        in_drop_folder = bool(drop_folder_ids and parents.intersection(drop_folder_ids))
+        if in_drop_folder:
+            trigger = "drop_folder"
+        elif shared_time and shared_time >= cutoff:
+            trigger = "shared_with_me"
+        else:
+            trigger = "modified"
 
         unresolved_comments: list[DriveCommentInfo] = []
         if cfg.google_workspace.drive.scan_comments:
@@ -273,11 +339,26 @@ def scan_drive_activity(cfg: AppConfig) -> list[DriveActivityItem]:
             except Exception:
                 unresolved_comments = []
 
+        # Extract compact text/OCR preview for drop-folder PDFs so Stage 2 Gemini 4 sees actual contents
+        extracted_text = ""
+        used_ocr = False
+        mime = f.get("mimeType", "")
+        file_size = int(f.get("size") or 0)
+        if in_drop_folder and mime == PDF_MIME and 0 < file_size <= cfg.google_workspace.drive.max_pdf_bytes:
+            try:
+                pdf_bytes = service.files().get_media(fileId=f["id"], supportsAllDrives=True).execute()
+                if isinstance(pdf_bytes, bytes):
+                    extracted_text, used_ocr = extract_pdf_text_from_bytes(
+                        pdf_bytes, filename=f.get("name", "document.pdf"), max_pages=6, max_chars=3000
+                    )
+            except Exception:
+                extracted_text = ""
+
         items.append(
             DriveActivityItem(
                 file_id=f["id"],
                 name=f.get("name", "(Untitled)"),
-                mime_type=f.get("mimeType", ""),
+                mime_type=mime,
                 web_view_link=f.get("webViewLink", ""),
                 modified_time=modified_time,
                 last_modifying_user_name=last_user.get("displayName", ""),
@@ -286,6 +367,8 @@ def scan_drive_activity(cfg: AppConfig) -> list[DriveActivityItem]:
                 owners=owners,
                 unresolved_comments=unresolved_comments,
                 trigger_reason=trigger,
+                extracted_text=extracted_text,
+                used_ocr=used_ocr,
             )
         )
     return items
@@ -337,12 +420,25 @@ def get_drive_file_content(
     )
     mime = meta.get("mimeType", "")
     text = ""
+    used_ocr = False
     if mime in (GOOGLE_DOC_MIME, GOOGLE_SLIDES_MIME):
         raw = service.files().export_media(fileId=file_id, mimeType="text/plain").execute()
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
     elif mime == GOOGLE_SHEET_MIME:
         raw = service.files().export_media(fileId=file_id, mimeType="text/csv").execute()
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    elif mime == PDF_MIME:
+        size_bytes = int(meta.get("size") or 0)
+        if size_bytes > cfg.google_workspace.drive.max_pdf_bytes:
+            text = (
+                f"[PDF exceeds max_pdf_bytes ({size_bytes} bytes); open via {meta.get('webViewLink', '')}]"
+            )
+        else:
+            raw = service.files().get_media(fileId=file_id, supportsAllDrives=True).execute()
+            if isinstance(raw, bytes):
+                text, used_ocr = extract_pdf_text_from_bytes(
+                    raw, filename=meta.get("name", "document.pdf"), max_pages=10, max_chars=max_chars + 100
+                )
     elif mime.startswith("text/") or mime in {"application/json", "application/xml"}:
         raw = service.files().get_media(fileId=file_id, supportsAllDrives=True).execute()
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
@@ -356,6 +452,7 @@ def get_drive_file_content(
         "mime_type": mime,
         "web_view_link": meta.get("webViewLink", ""),
         "modified_time": meta.get("modifiedTime", ""),
+        "used_ocr": used_ocr,
         "truncated": truncated,
         "content": text[:max_chars],
     }
@@ -387,12 +484,45 @@ def list_drive_comments(cfg: AppConfig, file_id: str, *, include_resolved: bool 
     return out
 
 
+def resolve_target_calendars(service: Any, cfg: AppConfig) -> list[tuple[str, str]]:
+    """Resolve primary, explicit calendar_ids, and non-holiday subscribed calendars."""
+    cal_cfg = cfg.google_workspace.calendar
+    ignored_suffixes = tuple(s.lower() for s in cal_cfg.ignored_calendar_suffixes)
+    seen: dict[str, str] = {}
+
+    if cal_cfg.calendar_id:
+        seen[cal_cfg.calendar_id] = cal_cfg.calendar_id
+    for cid in cal_cfg.calendar_ids:
+        clean = cid.strip()
+        if clean:
+            seen.setdefault(clean, clean)
+
+    if cal_cfg.include_subscribed_calendars:
+        try:
+            resp = service.calendarList().list(minAccessRole="reader").execute()
+            for entry in resp.get("items", []):
+                cid = str(entry.get("id") or "").strip()
+                if not cid or not entry.get("selected", True):
+                    continue
+                if any(cid.lower().endswith(sfx) for sfx in ignored_suffixes):
+                    continue
+                summary = str(entry.get("summaryOverride") or entry.get("summary") or cid)
+                if entry.get("primary") and "primary" in seen:
+                    # Replace generic "primary" key with canonical primary email summary
+                    seen.pop("primary", None)
+                seen[cid] = summary
+        except Exception:
+            pass
+
+    return list(seen.items())
+
+
 def scan_upcoming_calendar_events(
     cfg: AppConfig,
     *,
     lookahead_hours: int | None = None,
 ) -> list[CalendarPrepItem]:
-    """Read-only scan of upcoming Google Calendar events within the configured prep window."""
+    """Read-only scan of upcoming Google Calendar events across primary and shared/subscribed calendars."""
     creds = load_readonly_credentials(cfg)
     service = build("calendar", "v3", credentials=creds, cache_discovery=False)
 
@@ -401,61 +531,76 @@ def scan_upcoming_calendar_events(
     time_min = (now + timedelta(minutes=cal_cfg.min_lead_minutes)).isoformat()
     time_max = (now + timedelta(hours=lookahead_hours or cal_cfg.lookahead_hours)).isoformat()
 
-    resp = (
-        service.events()
-        .list(
-            calendarId=cal_cfg.calendar_id,
-            timeMin=time_min,
-            timeMax=time_max,
-            singleEvents=True,
-            orderBy="startTime",
-            maxResults=40,
-        )
-        .execute()
-    )
-
+    calendars = resolve_target_calendars(service, cfg)
     events: list[CalendarPrepItem] = []
-    for ev in resp.get("items", []):
-        if ev.get("status") == "cancelled":
+    seen_event_keys: set[tuple[str, str]] = set()
+
+    for cal_id, cal_name in calendars:
+        try:
+            resp = (
+                service.events()
+                .list(
+                    calendarId=cal_id,
+                    timeMin=time_min,
+                    timeMax=time_max,
+                    singleEvents=True,
+                    orderBy="startTime",
+                    maxResults=40,
+                )
+                .execute()
+            )
+        except Exception:
             continue
-        start_obj = ev.get("start") or {}
-        end_obj = ev.get("end") or {}
-        is_all_day = "date" in start_obj and "dateTime" not in start_obj
-        start_iso = start_obj.get("dateTime") or start_obj.get("date") or ""
-        end_iso = end_obj.get("dateTime") or end_obj.get("date") or ""
 
-        attendees = [
-            CalendarAttendee(
-                email=a.get("email", ""),
-                display_name=a.get("displayName", ""),
-                response_status=a.get("responseStatus", ""),
-                is_self=bool(a.get("self", False)),
-                is_organizer=bool(a.get("organizer", False)),
-            )
-            for a in (ev.get("attendees") or [])
-        ]
-        attachments = [
-            att.get("fileUrl", "")
-            for att in (ev.get("attachments") or [])
-            if att.get("fileUrl")
-        ]
+        for ev in resp.get("items", []):
+            if ev.get("status") == "cancelled":
+                continue
+            start_obj = ev.get("start") or {}
+            end_obj = ev.get("end") or {}
+            is_all_day = "date" in start_obj and "dateTime" not in start_obj
+            start_iso = start_obj.get("dateTime") or start_obj.get("date") or ""
+            end_iso = end_obj.get("dateTime") or end_obj.get("date") or ""
 
-        events.append(
-            CalendarPrepItem(
-                event_id=ev["id"],
-                calendar_id=cal_cfg.calendar_id,
-                summary=ev.get("summary", "(Untitled event)"),
-                start_iso=start_iso,
-                end_iso=end_iso,
-                html_link=ev.get("htmlLink", ""),
-                location=ev.get("location", ""),
-                description=ev.get("description", ""),
-                organizer_email=(ev.get("organizer") or {}).get("email", ""),
-                attendees=attendees,
-                attachment_urls=attachments,
-                is_all_day=is_all_day,
+            dedupe_key = (str(ev.get("iCalUID") or ev["id"]), start_iso)
+            if dedupe_key in seen_event_keys:
+                continue
+            seen_event_keys.add(dedupe_key)
+
+            attendees = [
+                CalendarAttendee(
+                    email=a.get("email", ""),
+                    display_name=a.get("displayName", ""),
+                    response_status=a.get("responseStatus", ""),
+                    is_self=bool(a.get("self", False)),
+                    is_organizer=bool(a.get("organizer", False)),
+                )
+                for a in (ev.get("attendees") or [])
+            ]
+            attachments = [
+                att.get("fileUrl", "")
+                for att in (ev.get("attachments") or [])
+                if att.get("fileUrl")
+            ]
+
+            events.append(
+                CalendarPrepItem(
+                    event_id=ev["id"],
+                    calendar_id=cal_id,
+                    calendar_name=cal_name,
+                    summary=ev.get("summary", "(Untitled event)"),
+                    start_iso=start_iso,
+                    end_iso=end_iso,
+                    html_link=ev.get("htmlLink", ""),
+                    location=ev.get("location", ""),
+                    description=ev.get("description", ""),
+                    organizer_email=(ev.get("organizer") or {}).get("email", ""),
+                    attendees=attendees,
+                    attachment_urls=attachments,
+                    is_all_day=is_all_day,
+                )
             )
-        )
+
+    events.sort(key=lambda e: e.start_iso)
     return events
 
 

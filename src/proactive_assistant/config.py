@@ -162,6 +162,10 @@ class EmailConfig(BaseModel):
     draft_account: str = ""
     deduplicate_across_accounts: bool = True
     skip_if_draft_exists: bool = True
+    scan_waiting_sent: bool = True
+    waiting_min_days: int = Field(default=3, ge=1, le=30)
+    waiting_max_days: int = Field(default=14, ge=2, le=60)
+    max_waiting_threads_per_account: int = Field(default=15, ge=1, le=50)
     ignored_senders: list[str] = Field(
         default_factory=lambda: [
             "noreply@",
@@ -186,16 +190,47 @@ class DriveWatcherConfig(BaseModel):
     max_files: int = Field(default=25, ge=1, le=100)
     scan_comments: bool = True
     scan_shared_with_me: bool = True
+    scan_meeting_notes: bool = True
+    meeting_notes_patterns: list[str] = Field(
+        default_factory=lambda: [
+            "notes by gemini",
+            "meeting notes",
+            "meeting transcript",
+            " - notes",
+            "transcript",
+        ]
+    )
+    drop_folder_ids: list[str] = Field(default_factory=list)
+    drop_folder_names: list[str] = Field(default_factory=lambda: ["Proactive Inbox"])
+    max_pdf_bytes: int = Field(default=15_000_000, ge=100_000, le=50_000_000)
     ignored_folder_ids: list[str] = Field(default_factory=list)
 
 
 class CalendarWatcherConfig(BaseModel):
     enabled: bool = True
     calendar_id: str = "primary"
+    calendar_ids: list[str] = Field(default_factory=list)
+    include_subscribed_calendars: bool = True
+    ignored_calendar_suffixes: list[str] = Field(
+        default_factory=lambda: [
+            "#holiday@group.v.calendar.google.com",
+            "#contacts@group.v.calendar.google.com",
+            "#weeknum@group.v.calendar.google.com",
+        ]
+    )
     lookahead_hours: int = Field(default=36, ge=1, le=168)
     min_lead_minutes: int = Field(default=30, ge=0, le=1440)
     require_external_or_agenda: bool = True
     ignore_all_day: bool = True
+
+
+class LocalDropConfig(BaseModel):
+    enabled: bool = False
+    watch_dirs: list[str] = Field(default_factory=lambda: ["~/Documents/Proactive-Inbox"])
+    extensions: list[str] = Field(default_factory=lambda: [".pdf", ".txt", ".md"])
+    lookback_hours: int = Field(default=48, ge=1, le=336)
+    max_files: int = Field(default=15, ge=1, le=50)
+    max_file_bytes: int = Field(default=15_000_000, ge=10_000, le=50_000_000)
 
 
 class GoogleWorkspaceConfig(BaseModel):
@@ -216,6 +251,7 @@ class AppConfig(BaseModel):
     classifier: ClassifierConfig = Field(default_factory=ClassifierConfig)
     email: EmailConfig = Field(default_factory=EmailConfig)
     google_workspace: GoogleWorkspaceConfig = Field(default_factory=GoogleWorkspaceConfig)
+    local_drop: LocalDropConfig = Field(default_factory=LocalDropConfig)
 
     def resolved_db_path(self) -> Path:
         override = os.environ.get("PROACTIVE_ASSISTANT_DB")

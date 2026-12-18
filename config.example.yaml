@@ -66,6 +66,11 @@ email:
   deduplicate_across_accounts: true
   # Never collide with or overwrite an existing draft on the same thread
   skip_if_draft_exists: true
+  # Detect sent threads awaiting a counterparty reply after 3-14 days
+  scan_waiting_sent: true
+  waiting_min_days: 3
+  waiting_max_days: 14
+  max_waiting_threads_per_account: 15
   ignored_senders:
     - "noreply@"
     - "no-reply@"
@@ -104,11 +109,41 @@ google_workspace:
     max_files: 25
     scan_comments: true
     scan_shared_with_me: true
+    scan_meeting_notes: true
+    meeting_notes_patterns:
+      - "notes by gemini"
+      - "meeting notes"
+      - "meeting transcript"
+      - " - notes"
+      - "transcript"
+    drop_folder_ids: []
+    drop_folder_names:
+      - "Proactive Inbox"
+    max_pdf_bytes: 15000000
     ignored_folder_ids: []
   calendar:
     enabled: true
     calendar_id: "primary"
+    calendar_ids: []
+    include_subscribed_calendars: true
+    ignored_calendar_suffixes:
+      - "#holiday@group.v.calendar.google.com"
+      - "#contacts@group.v.calendar.google.com"
+      - "#weeknum@group.v.calendar.google.com"
     lookahead_hours: 36
     min_lead_minutes: 30
     require_external_or_agenda: true
     ignore_all_day: true
+
+local_drop:
+  # Optional opt-in local folder watcher for dropped PDFs (invoices, quotes, contracts, permits)
+  enabled: false
+  watch_dirs:
+    - "~/Documents/Proactive-Inbox"
+  extensions:
+    - ".pdf"
+    - ".txt"
+    - ".md"
+  lookback_hours: 48
+  max_files: 15
+  max_file_bytes: 15000000

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-proactive-assistant"
-version = "1.1.0"
-description = "Local-first Antigravity plugin, background sidecar scanner, and read/draft MCP server for proactive Gmail, Google Drive/Docs, and Calendar action items."
+version = "1.2.0"
+description = "Local-first Antigravity plugin, background sidecar scanner, and read/draft MCP server for proactive Gmail, Google Drive/Docs/PDFs, Calendar, and drop-folder action items."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -18,6 +18,7 @@ dependencies = [
     "google-api-python-client>=2.150",
     "google-auth>=2.35",
     "google-auth-oauthlib>=1.2",
+    "pypdf>=5.0",
 ]
 
 [project.optional-dependencies]

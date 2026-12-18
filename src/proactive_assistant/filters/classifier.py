@@ -75,6 +75,11 @@ DECISION CALIBRATION (BE SELECTIVE — HIGH SIGNAL ONLY):
   deliverable), set `deadline_iso` to `YYYY-MM-DD` (or ISO-8601) and `deadline_summary` to
   one crisp phrase (e.g. "Vendor quote valid until 2026-11-27"). Otherwise leave `deadline_iso`
   as null.
+- Payment reconciliation: If `matched_payment` is present on an invoice item showing an
+  outgoing money transfer (e.g. Interac e-Transfer, PayPal, bank payment) that already
+  settled the invoice (`confidence="high"` or matching payee after the invoice date), set
+  `should_dispatch=false` unless there is clearly a separate unanswered question or remaining
+  unpaid balance.
 - User feedback calibration: If `<user_feedback_history>` is supplied, treat senders with
   repeated dismissals and zero replies sceptically (unless there is a clear new urgent issue)
   and treat senders with prior acted-on replies as higher signal."""
@@ -136,6 +141,7 @@ def serialize_candidates_for_prompt(
                 "message_count",
                 "attachment_names",
                 "pdf_attachments_text",
+                "matched_payment",
                 "snippet",
                 "body_preview",
                 "name",

@@ -651,32 +651,41 @@ def render_history_audit_report(
     items: list[dict[str, Any]],
     account_stats: dict[str, dict[str, int]],
     total_evaluated: int,
+    paid_matches: dict[int, dict[str, Any]] | None = None,
 ) -> str:
     """Render a clean, scannable British English Markdown report with clickable Gmail links."""
     now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-    owe_items = [i for i in items if i["direction"] == "you_owe_reply"]
+    paid_map = paid_matches or {}
+    owe_items = [i for i in items if i["direction"] == "you_owe_reply" and int(i["id"]) not in paid_map]
+    paid_items = [i for i in items if i["direction"] == "you_owe_reply" and int(i["id"]) in paid_map]
     wait_items = [i for i in items if i["direction"] == "waiting_on_them"]
 
+    paid_note = f", {len(paid_items)} *Matched Transfer / Likely Paid*" if paid_items else ""
     lines: list[str] = [
         f"# {years}-Year Email Obligations Audit (`{run_key}`)",
         "",
         f"- **Generated**: {now_str}",
         f"- **Focus profile**: `{focus}`",
         f"- **Total candidate threads evaluated**: {total_evaluated}",
-        f"- **Actionable findings**: **{len(items)}** ({len(owe_items)} *You Owe a Reply*, {len(wait_items)} *Waiting on Them*)",
+        f"- **Actionable findings**: **{len(owe_items) + len(wait_items)}** ({len(owe_items)} *You Owe a Reply*, {len(wait_items)} *Waiting on Them*{paid_note})",
         "",
-        "## Mailbox Coverage",
-        "",
-        "| Account | Sent Msgs | Non-Bulk Received | Raw You-Owe Threads | Raw Waiting Threads | Screened Candidates |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for acc_email, st in account_stats.items():
-        lines.append(
-            f"| `{acc_email}` | {st.get('sent_messages', 0):,} | {st.get('received_messages', 0):,} | "
-            f"{st.get('threads_you_owe_raw', 0):,} | {st.get('threads_waiting_raw', 0):,} | "
-            f"{st.get('candidates_after_headers', 0):,} |"
+    if account_stats:
+        lines.extend(
+            [
+                "## Mailbox Coverage",
+                "",
+                "| Account | Sent Msgs | Non-Bulk Received | Raw You-Owe Threads | Raw Waiting Threads | Screened Candidates |",
+                "| --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
         )
-    lines.append("")
+        for acc_email, st in account_stats.items():
+            lines.append(
+                f"| `{acc_email}` | {st.get('sent_messages', 0):,} | {st.get('received_messages', 0):,} | "
+                f"{st.get('threads_you_owe_raw', 0):,} | {st.get('threads_waiting_raw', 0):,} | "
+                f"{st.get('candidates_after_headers', 0):,} |"
+            )
+        lines.append("")
 
     def _render_section(heading: str, rows: list[dict[str, Any]]) -> None:
         lines.extend([f"## {heading} ({len(rows)})", ""])
@@ -701,8 +710,38 @@ def render_history_audit_report(
                 ]
             )
 
-    _render_section("1. You Owe a Reply", owe_items)
+    owe_heading = "1. You Owe a Reply — Unresolved / Unverified" if paid_items else "1. You Owe a Reply"
+    _render_section(owe_heading, owe_items)
     _render_section("2. Waiting on Them", wait_items)
+
+    if paid_items:
+        lines.extend(
+            [
+                f"## 3. Matched Outgoing Transfers — Likely Already Paid ({len(paid_items)})",
+                "",
+                "These previously flagged invoices matched a completed outgoing money transfer (Interac e-Transfer, PayPal, or bank transfer) dated on or after the invoice. Review briefly if you want to confirm exact partial vs. full settlement:",
+                "",
+                "| Audit # | Invoice Date | Subject & Counterparty | Matched Transfer | Proof |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for row in paid_items:
+            pm = paid_map[int(row["id"])]
+            transfers = pm.get("transfers") or []
+            proof_links = ", ".join(
+                f"[{t['date']} {t['amount'] or t['rail']}]({t['gmail_url']})"
+                if t.get("gmail_url")
+                else f"{t['date']} {t['amount'] or t['rail']}"
+                for t in transfers
+            )
+            inv_date = str(row.get("date_iso") or "")[:10]
+            subj_clean = str(row.get("subject") or "").replace("|", "/")[:60]
+            reason_clean = str(pm.get("reason") or "").replace("|", "/")
+            conf = str(pm.get("confidence") or "medium").upper()
+            lines.append(
+                f"| `#{row['id']}` | `{inv_date}` | [{subj_clean}]({row['gmail_url']}) | `[{conf}]` {reason_clean} | {proof_links or '—'} |"
+            )
+        lines.append("")
 
     lines.extend(
         [
@@ -719,6 +758,111 @@ def render_history_audit_report(
         ]
     )
     return "\n".join(lines) + "\n"
+
+
+def reconcile_history_audit_payments(
+    cfg: AppConfig,
+    store: StateStore,
+    *,
+    years: int = 5,
+    focus: str = "obligations",
+    output_path: Path | None = None,
+    account_stats: dict[str, dict[str, int]] | None = None,
+    payments_override: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Cross-check stored audit findings against outgoing payment transfers and write a reconciled report."""
+    from proactive_assistant.payments import (
+        collect_all_payment_confirmations,
+        is_invoice_like,
+        match_payments_for_invoice,
+        payment_match_summary_dict,
+    )
+
+    run_key = f"{focus}:{years}y"
+    actionable_rows = store.list_history_audit_items(run_key, actionable_only=True, limit=500)
+    all_rows = store.list_history_audit_items(run_key, actionable_only=False, limit=5000)
+
+    errors: list[str] = []
+    if payments_override is not None:
+        payments = list(payments_override)
+    else:
+        payments, pay_errs = collect_all_payment_confirmations(
+            cfg, lookback=f"{years}y", max_messages_per_account=600
+        )
+        errors.extend(pay_errs)
+
+    paid_matches: dict[int, dict[str, Any]] = {}
+    for row in actionable_rows:
+        if row.get("direction") != "you_owe_reply":
+            continue
+        subject_text = str(row.get("subject") or "")
+        reason_text = str(row.get("reason") or "")
+        snippet_text = str(row.get("snippet") or "")
+        # Strict bill/invoice gate so non-invoice correspondence (e.g. design decisions, scheduling, claims)
+        # is never swept into paid matches just because a later vendor payment exists.
+        if row.get("category") in {"financial", "insurance", "tax"}:
+            is_bill = is_invoice_like(subject_text, f"{reason_text}\n{snippet_text}")
+        else:
+            is_bill = is_invoice_like(subject_text, snippet_text) and is_invoice_like("", reason_text)
+
+        match = (
+            match_payments_for_invoice(
+                invoice_date_iso=str(row.get("date_iso") or ""),
+                counterparty=str(row.get("counterparty") or ""),
+                subject=subject_text,
+                body_text=f"{reason_text}\n{snippet_text}",
+                payments=payments,
+            )
+            if is_bill
+            else None
+        )
+        if match is not None:
+            paid_matches[int(row["id"])] = payment_match_summary_dict(match)
+            store.update_history_audit_status(int(row["id"]), "paid_verified")
+        elif row.get("status") == "paid_verified":
+            store.update_history_audit_status(int(row["id"]), "open")
+
+    report_md = render_history_audit_report(
+        run_key=run_key,
+        years=years,
+        focus=focus,
+        items=actionable_rows,
+        account_stats=account_stats or {},
+        total_evaluated=len(all_rows),
+        paid_matches=paid_matches,
+    )
+
+    if output_path is None:
+        reports_dir = cfg.resolved_db_path().parent / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%d")
+        output_path = reports_dir / f"history_audit_{focus}_{years}y_reconciled_{stamp}.md"
+    else:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(report_md, encoding="utf-8")
+
+    remaining_owe = sum(
+        1 for r in actionable_rows if r["direction"] == "you_owe_reply" and int(r["id"]) not in paid_matches
+    )
+    remaining_wait = sum(1 for r in actionable_rows if r["direction"] == "waiting_on_them")
+
+    return {
+        "run_key": run_key,
+        "report_path": str(output_path),
+        "payments_indexed": len(payments),
+        "matched_paid_count": len(paid_matches),
+        "remaining_you_owe_count": remaining_owe,
+        "remaining_waiting_count": remaining_wait,
+        "matched_items": [
+            {
+                "audit_id": aid,
+                "confidence": pm["confidence"],
+                "reason": pm["reason"],
+            }
+            for aid, pm in paid_matches.items()
+        ],
+        "errors": errors,
+    }
 
 
 def run_history_audit(
@@ -886,6 +1030,33 @@ def run_history_audit(
     actionable_rows = store.list_history_audit_items(run_key, actionable_only=True, limit=500)
     all_rows = store.list_history_audit_items(run_key, actionable_only=False, limit=5000)
 
+    paid_matches: dict[int, dict[str, Any]] = {}
+    if cfg.email.reconcile_invoice_payments and evaluator is None:
+        rec = reconcile_history_audit_payments(
+            cfg,
+            store,
+            years=years,
+            focus=focus,
+            output_path=output_path,
+            account_stats=account_stats,
+        )
+        errors.extend(rec["errors"])
+        return {
+            "run_key": run_key,
+            "years": years,
+            "focus": focus,
+            "report_path": rec["report_path"],
+            "candidates_deduped": len(deduped),
+            "evaluated_this_run": evaluated_now,
+            "total_evaluated_in_db": len(all_rows),
+            "actionable_count": rec["remaining_you_owe_count"] + rec["remaining_waiting_count"],
+            "you_owe_reply_count": rec["remaining_you_owe_count"],
+            "waiting_on_them_count": rec["remaining_waiting_count"],
+            "matched_paid_count": rec["matched_paid_count"],
+            "account_stats": account_stats,
+            "errors": errors,
+        }
+
     report_md = render_history_audit_report(
         run_key=run_key,
         years=years,
@@ -893,6 +1064,7 @@ def run_history_audit(
         items=actionable_rows,
         account_stats=account_stats,
         total_evaluated=len(all_rows),
+        paid_matches=paid_matches,
     )
 
     if output_path is None:

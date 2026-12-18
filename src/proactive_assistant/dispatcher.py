@@ -71,11 +71,12 @@ def build_proactive_prompt(
     elif item.source == SourceKind.EMAIL:
         source_workflow = (
             "1. Call `get_email_thread` (and targeted `search_mail` / `search_drive_files` as needed) to read the full context.\n"
-            "2. Run web research if facts, specs, pricing, policy terms, or options need verification.\n"
-            "3. Craft a clear, natural reply calibrated to the sender and stage it ONLY as a threaded draft "
+            "2. **Invoice / payment check**: If this email is an invoice, bill, or balance due, inspect `matched_payment` in context and run a targeted `search_mail` for outgoing Interac e-Transfer (`from:payments.interac.ca`), PayPal, or bank transfer confirmations matching the vendor/amount; if already paid with no other open question, close via `update_item_status(status='done', notes='already_paid: ...')`.\n"
+            "3. Run web research if facts, specs, pricing, policy terms, or options need verification.\n"
+            "4. Craft a clear, natural reply calibrated to the sender and stage it ONLY as a threaded draft "
             "via `stage_gmail_draft` (preserving `In-Reply-To` and `References`).\n"
-            "4. Call `update_item_status` with `status='drafted'` and the draft URL/reference.\n"
-            "5. Present the complete email (`To`, `Cc`, `Subject`, full body), clickable Gmail link, and a concise summary of your research for user review."
+            "5. Call `update_item_status` with `status='drafted'` and the draft URL/reference.\n"
+            "6. Present the complete email (`To`, `Cc`, `Subject`, full body), clickable Gmail link, and a concise summary of your research for user review."
         )
     elif item.source == SourceKind.DRIVE and item.context.get("trigger_reason") == "meeting_notes_action_extraction":
         source_workflow = (

@@ -36,7 +36,10 @@ from proactive_assistant.connectors.google_workspace import (
 from proactive_assistant.dispatcher import dispatch_action_item
 from proactive_assistant.filters.classifier import GeminiActionClassifier
 from proactive_assistant.filters.topics import resolve_topic_slug
-from proactive_assistant.history_audit import run_history_audit
+from proactive_assistant.history_audit import (
+    reconcile_history_audit_payments,
+    run_history_audit,
+)
 from proactive_assistant.models import ActionItem, ItemStatus, Priority, SourceKind
 from proactive_assistant.persona import calibrate_voice_and_contacts
 from proactive_assistant.scanner import run_scan_cycle
@@ -394,6 +397,22 @@ def cmd_audit_history(args: argparse.Namespace) -> int:
     return 0 if not result["errors"] else 1
 
 
+def cmd_audit_reconcile(args: argparse.Namespace) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg, _ = load_config(args.config)
+    store = StateStore(cfg.resolved_db_path())
+    out_path = Path(args.output).expanduser() if args.output else None
+    result = reconcile_history_audit_payments(
+        cfg,
+        store,
+        years=args.years,
+        focus=args.focus,
+        output_path=out_path,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if not result["errors"] else 1
+
+
 def cmd_audit_draft(args: argparse.Namespace) -> int:
     cfg, _ = load_config(args.config)
     store = StateStore(cfg.resolved_db_path())
@@ -651,6 +670,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--batch-size", type=int, default=10, help="Gemini 4 classification batch size")
     p_audit.add_argument("--output", help="Custom output path for the Markdown report")
     p_audit.set_defaults(func=cmd_audit_history)
+
+    p_arec = sub.add_parser(
+        "audit-reconcile",
+        help="Reconcile stored history audit invoices against outgoing Interac/PayPal/bank payment transfers",
+    )
+    p_arec.add_argument("--years", type=int, default=5, help="Lookback window in years (default 5)")
+    p_arec.add_argument("--focus", choices=["obligations", "relationships", "all"], default="obligations")
+    p_arec.add_argument("--output", help="Custom output path for the reconciled Markdown report")
+    p_arec.set_defaults(func=cmd_audit_reconcile)
 
     p_adraft = sub.add_parser(
         "audit-draft",

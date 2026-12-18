@@ -80,6 +80,9 @@ email:
   extract_pdf_attachments: true
   max_pdf_attachment_bytes: 10000000
   max_pdfs_per_message: 2
+  # Cross-check invoices against outgoing Interac e-Transfer / bank / PayPal confirmations
+  reconcile_invoice_payments: true
+  payment_lookback_days: 60
   ignored_senders:
     - "noreply@"
     - "no-reply@"

@@ -37,6 +37,7 @@ Aim to complete each background proactive item within **~8–12 tool calls (~60 
    - If the item is a **48h/24h deadline nudge**, check read-only whether the user already replied or paid; if closed, mark `status="done"`, otherwise refresh the draft clearly highlighting the exact due date/amount.
 2. **Correlate supporting sources**:
    - Use `search_mail` if earlier threads with the same contact, vendor, quote number, or reference ID exist.
+   - **Invoice / Payment Reconciliation**: Whenever an email, PDF, or Drive doc involves an invoice, deductible, or balance due, check `matched_payment` in context and run a quick `search_mail(query="from:payments.interac.ca OR \"Receipt for Your Payment\" <vendor>")` across accounts to verify whether payment has already occurred (including split-day transfers). If clearly paid with no other open question, cite the transfer confirmation and close via `update_item_status(status="done", notes="already_paid: ...")`.
    - Use `search_drive_files` / `get_drive_file_content` if the email references a shared doc, spreadsheet, PDF estimate, or presentation.
 3. **Deep research**: Use `search_web` whenever technical specs, product comparisons, pricing benchmarks, policy rules, schedules, or options will make the response materially stronger. Cite verified facts concisely.
 4. **Stage a threaded Gmail draft**:

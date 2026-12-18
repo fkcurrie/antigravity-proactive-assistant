@@ -18,7 +18,7 @@ Guide the user through running, reviewing, or cherry-picking items from a resuma
    CLI="$HOME/.gemini/config/plugins/proactive-assistant/scripts/run_cli.sh"
    "$CLI" audit-history --years 5 --focus obligations --batch-size 10
    ```
-   *(Supports `--focus obligations|relationships|all` and `--years 1..10`.)*
+   *(Supports `--focus obligations|relationships|all` and `--years 1..10`; automatically reconciles flagged invoices against outgoing Interac e-Transfer, PayPal, Wise, Zelle, Venmo, Square/Stripe, and bank transfer confirmations. To re-run payment reconciliation cleanly on an already-completed audit without re-calling Gemini, run `"$CLI" audit-reconcile --years 5 --focus obligations`.)*
 3. **Present top findings cleanly**: Group High-priority items into **You Owe a Reply** and **Waiting on Them**, showing `#AuditID`, date, counterparty, clickable Gmail link, and 1-line summary.
 4. **Cherry-pick drafting on request**: When the user selects specific `#AuditID` numbers:
    - Either run `"$CLI" audit-draft <ID>` to open a topic-grouped Antigravity chat, OR

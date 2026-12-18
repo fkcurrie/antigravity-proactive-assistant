@@ -43,6 +43,13 @@ from proactive_assistant.filters.heuristics import (
 )
 from proactive_assistant.filters.topics import resolve_topic_slug
 from proactive_assistant.models import ActionItem, ItemStatus, Priority, ScanSummary, SourceKind
+from proactive_assistant.payments import (
+    PaymentRecord,
+    collect_all_payment_confirmations,
+    is_invoice_like,
+    match_payments_for_invoice,
+    payment_match_summary_dict,
+)
 from proactive_assistant.state import StateStore, priority_rank
 
 log = logging.getLogger("proactive_assistant.scanner")
@@ -114,8 +121,9 @@ def sync_external_resolutions(
     store: StateStore,
     *,
     dry_run: bool = False,
+    payments: list[PaymentRecord] | None = None,
 ) -> tuple[int, list[str]]:
-    """Detect emails replied to externally, mark SQLite items/deadlines done, and archive sidebar chats."""
+    """Detect emails replied to or invoices paid externally, mark items/deadlines done, and archive chats."""
     if not cfg.scanner.auto_resolve_external_replies or not cfg.email.enabled:
         return 0, []
 
@@ -131,6 +139,7 @@ def sync_external_resolutions(
 
     account_map = {a.email.lower(): a for a in cfg.email.accounts if a.enabled}
     resolved_count = 0
+    resolved_ids: set[int] = set()
     errors: list[str] = []
 
     for acc_email, rows in by_account.items():
@@ -160,6 +169,7 @@ def sync_external_resolutions(
             if not row:
                 continue
             resolved_count += 1
+            resolved_ids.add(int(row["id"]))
             if dry_run:
                 continue
             reason = str(info.get("reason") or "external_reply_detected")
@@ -173,6 +183,49 @@ def sync_external_resolutions(
             conv_id = str(row.get("conversation_id") or "")
             if conv_id and cfg.scanner.auto_archive_resolved_conversations:
                 archive_conversation_if_available(conv_id)
+
+    # Also check open invoice items against outgoing Interac e-Transfer / bank / PayPal confirmations
+    if cfg.email.reconcile_invoice_payments:
+        open_invoices = [
+            row
+            for row in active
+            if int(row["id"]) not in resolved_ids
+            and not bool((row.get("context") or {}).get("followup_mode", False))
+            and is_invoice_like(
+                str(row.get("title") or ""),
+                f"{(row.get('context') or {}).get('body_preview', '')}\n{(row.get('context') or {}).get('pdf_attachments_text', '')}",
+            )
+        ]
+        if open_invoices:
+            if payments is None:
+                payments, pay_errs = collect_all_payment_confirmations(
+                    cfg, lookback=f"{cfg.email.payment_lookback_days}d"
+                )
+                errors.extend(pay_errs)
+            for row in open_invoices:
+                ctx = row.get("context") or {}
+                match = match_payments_for_invoice(
+                    invoice_date_iso=str(ctx.get("date_iso") or row.get("created_at") or ""),
+                    counterparty=f"{ctx.get('sender', '')} {ctx.get('sender_email', '')}",
+                    subject=str(ctx.get("subject") or row.get("title") or ""),
+                    body_text=f"{ctx.get('body_preview', '')}\n{ctx.get('pdf_attachments_text', '')}",
+                    payments=payments,
+                )
+                if match is None:
+                    continue
+                resolved_count += 1
+                if dry_run:
+                    continue
+                store.update_status(
+                    int(row["id"]),
+                    ItemStatus.DONE,
+                    notes=f"auto_resolved_payment: {match.reason}",
+                    record_feedback=cfg.feedback.enabled,
+                    auto_mute_threshold=cfg.feedback.auto_mute_threshold,
+                )
+                conv_id = str(row.get("conversation_id") or "")
+                if conv_id and cfg.scanner.auto_archive_resolved_conversations:
+                    archive_conversation_if_available(conv_id)
 
     return resolved_count, errors
 
@@ -390,6 +443,45 @@ def run_scan_cycle(
             skipped_dedupe += 1
         else:
             unseen_candidates.append(item)
+
+    # 4b. Annotate unseen invoice-like candidates with matching recent payment confirmations
+    if cfg.email.reconcile_invoice_payments and unseen_candidates:
+        invoice_candidates = [
+            it
+            for it in unseen_candidates
+            if it.source in {SourceKind.EMAIL, SourceKind.LOCAL_FILE, SourceKind.DRIVE}
+            and not bool(it.context.get("followup_mode", False))
+            and is_invoice_like(
+                it.title,
+                f"{it.context.get('body_preview', '')}\n{it.context.get('pdf_attachments_text', '')}\n{it.context.get('extracted_text', '')}",
+            )
+        ]
+        if invoice_candidates:
+            recent_payments, pay_errs = collect_all_payment_confirmations(
+                cfg, lookback=f"{cfg.email.payment_lookback_days}d"
+            )
+            errors.extend(pay_errs)
+            if recent_payments:
+                enriched: list[ActionItem] = []
+                for it in unseen_candidates:
+                    if it in invoice_candidates:
+                        pm = match_payments_for_invoice(
+                            invoice_date_iso=str(it.context.get("date_iso") or it.context.get("modified_iso") or ""),
+                            counterparty=f"{it.context.get('sender', '')} {it.context.get('sender_email', '')}",
+                            subject=str(it.context.get("subject") or it.title),
+                            body_text=(
+                                f"{it.context.get('body_preview', '')}\n"
+                                f"{it.context.get('pdf_attachments_text', '')}\n"
+                                f"{it.context.get('extracted_text', '')}"
+                            ),
+                            payments=recent_payments,
+                        )
+                        if pm is not None:
+                            it = it.model_copy(
+                                update={"context": {**it.context, "matched_payment": payment_match_summary_dict(pm)}}
+                            )
+                    enriched.append(it)
+                unseen_candidates = enriched
 
     # 5. Stage 2: Zero-tool Gemini 4 structured-JSON pre-classifier on unseen candidates
     assessments: dict[str, ItemAssessment] = {}

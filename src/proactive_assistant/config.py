@@ -174,6 +174,9 @@ class EmailConfig(BaseModel):
     extract_pdf_attachments: bool = True
     max_pdf_attachment_bytes: int = Field(default=10_000_000, ge=100_000, le=25_000_000)
     max_pdfs_per_message: int = Field(default=2, ge=1, le=5)
+    # Cross-check invoices against outgoing Interac e-Transfer / bank / PayPal confirmations
+    reconcile_invoice_payments: bool = True
+    payment_lookback_days: int = Field(default=60, ge=7, le=365)
     ignored_senders: list[str] = Field(
         default_factory=lambda: [
             "noreply@",

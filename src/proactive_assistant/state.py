@@ -57,6 +57,67 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS deadlines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER,
+    source TEXT NOT NULL,
+    account TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT 'general',
+    title TEXT NOT NULL,
+    due_iso TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    nudged_48h INTEGER NOT NULL DEFAULT 0,
+    nudged_24h INTEGER NOT NULL DEFAULT 0,
+    conversation_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(source, account, external_id, due_iso)
+);
+
+CREATE INDEX IF NOT EXISTS idx_deadlines_status_due ON deadlines(status, due_iso ASC);
+
+CREATE TABLE IF NOT EXISTS sender_feedback (
+    sender_email TEXT PRIMARY KEY,
+    domain TEXT NOT NULL DEFAULT '',
+    dismissed_count INTEGER NOT NULL DEFAULT 0,
+    acted_count INTEGER NOT NULL DEFAULT 0,
+    consecutive_dismissals INTEGER NOT NULL DEFAULT 0,
+    muted INTEGER NOT NULL DEFAULT 0,
+    muted_reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sender_feedback_muted ON sender_feedback(muted, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS history_audit_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_key TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    account TEXT NOT NULL,
+    thread_id_hex TEXT NOT NULL,
+    message_id TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL,
+    counterparty TEXT NOT NULL,
+    date_iso TEXT NOT NULL,
+    last_sent_to_contact_iso TEXT NOT NULL DEFAULT '',
+    gmail_url TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT 'general',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    is_actionable INTEGER NOT NULL DEFAULT 0,
+    category TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    suggested_angle TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(run_key, direction, account, thread_id_hex)
+);
+
+CREATE INDEX IF NOT EXISTS idx_history_audit_run ON history_audit_items(run_key, is_actionable DESC, priority, date_iso DESC);
 """
 
 
@@ -65,7 +126,7 @@ def _now_iso() -> str:
 
 
 class StateStore:
-    """Thread-safe WAL-mode SQLite persistence for the proactive scanner & MCP server."""
+    """Thread-safe WAL-mode SQLite persistence for proactive scanner & MCP server."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -89,7 +150,10 @@ class StateStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_items_topic ON items(topic, updated_at DESC)")
 
     def upsert_if_changed(self, item: ActionItem) -> tuple[bool, int]:
-        """Insert a new item or reactivate an existing one only if its fingerprint changed."""
+        """Insert a new item or reactivate an existing one only if its fingerprint changed.
+
+        Returns `(is_actionable_change, row_id)`.
+        """
         now = _now_iso()
         with self._connect() as conn:
             row = conn.execute(
@@ -104,6 +168,8 @@ class StateStore:
             if row is not None:
                 if row["fingerprint"] == item.fingerprint:
                     return False, int(row["id"])
+                # Content changed (e.g., new reply in thread or new Drive comment):
+                # reactivate unless explicitly muted/dismissed on identical scope.
                 conn.execute(
                     """
                     UPDATE items
@@ -202,8 +268,11 @@ class StateStore:
         *,
         draft_ref: str | None = None,
         notes: str | None = None,
+        record_feedback: bool = True,
+        auto_mute_threshold: int = 3,
     ) -> bool:
         now = _now_iso()
+        existing = self.get_item(item_id)
         with self._connect() as conn:
             cur = conn.execute(
                 """
@@ -215,6 +284,414 @@ class StateStore:
                 WHERE id = ?
                 """,
                 (status.value, draft_ref, notes, now, item_id),
+            )
+            updated = cur.rowcount > 0
+
+        if updated and existing is not None:
+            if status in {ItemStatus.DONE, ItemStatus.DISMISSED}:
+                self.resolve_deadlines_for_external(
+                    str(existing.get("source") or ""),
+                    str(existing.get("account") or ""),
+                    str(existing.get("external_id") or ""),
+                    new_status="resolved" if status == ItemStatus.DONE else "dismissed",
+                )
+            if record_feedback:
+                ctx = existing.get("context") or {}
+                sender_email = str(
+                    ctx.get("sender_email") or ctx.get("last_modifying_user_email") or ""
+                ).strip().lower()
+                if sender_email and "@" in sender_email:
+                    if status == ItemStatus.DISMISSED:
+                        self.record_sender_feedback(
+                            sender_email,
+                            outcome="dismissed",
+                            auto_mute_threshold=auto_mute_threshold,
+                        )
+                    elif status == ItemStatus.DONE:
+                        self.record_sender_feedback(
+                            sender_email,
+                            outcome="acted",
+                            auto_mute_threshold=auto_mute_threshold,
+                        )
+        return updated
+
+    def list_active_email_items(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return open/in-flight email items eligible for external-reply auto-resolution."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM items
+                WHERE source = 'email' AND status IN ('new', 'dispatched', 'drafted')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["context"] = json.loads(d.pop("context_json", "{}"))
+            results.append(d)
+        return results
+
+    # ── Commitments & Deadlines ─────────────────────────────────────────────
+
+    def upsert_deadline(
+        self,
+        *,
+        item_id: int | None,
+        source: str,
+        account: str,
+        external_id: str,
+        topic: str,
+        title: str,
+        due_iso: str,
+        summary: str = "",
+        conversation_id: str | None = None,
+    ) -> int:
+        now = _now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO deadlines (
+                    item_id, source, account, external_id, topic, title, due_iso,
+                    summary, status, conversation_id, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                ON CONFLICT(source, account, external_id, due_iso) DO UPDATE SET
+                    item_id = COALESCE(excluded.item_id, deadlines.item_id),
+                    topic = excluded.topic,
+                    title = excluded.title,
+                    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE deadlines.summary END,
+                    conversation_id = COALESCE(excluded.conversation_id, deadlines.conversation_id),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    item_id,
+                    source,
+                    account,
+                    external_id,
+                    topic,
+                    title,
+                    due_iso,
+                    summary,
+                    conversation_id,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT id FROM deadlines
+                WHERE source = ? AND account = ? AND external_id = ? AND due_iso = ?
+                """,
+                (source, account, external_id, due_iso),
+            ).fetchone()
+            return int(row["id"]) if row else int(cur.lastrowid)
+
+    def list_deadlines(self, *, status: str = "open", limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status == "all":
+                rows = conn.execute(
+                    "SELECT * FROM deadlines ORDER BY due_iso ASC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM deadlines WHERE status = ? ORDER BY due_iso ASC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_deadline_nudged(self, deadline_id: int, window_hours: int) -> None:
+        col = "nudged_24h" if window_hours <= 24 else "nudged_48h"
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE deadlines SET {col} = 1, updated_at = ? WHERE id = ?",
+                (_now_iso(), deadline_id),
+            )
+
+    def update_deadline_status(self, deadline_id: int, status: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE deadlines SET status = ?, updated_at = ? WHERE id = ?",
+                (status, _now_iso(), deadline_id),
+            )
+            return cur.rowcount > 0
+
+    def resolve_deadlines_for_external(
+        self,
+        source: str,
+        account: str,
+        external_id: str,
+        *,
+        new_status: str = "resolved",
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE deadlines
+                SET status = ?, updated_at = ?
+                WHERE source = ? AND account = ? AND external_id = ? AND status = 'open'
+                """,
+                (new_status, _now_iso(), source, account, external_id),
+            )
+            return int(cur.rowcount)
+
+    # ── Self-Tuning Sender Feedback ─────────────────────────────────────────
+
+    def record_sender_feedback(
+        self,
+        sender_email: str,
+        *,
+        outcome: str,
+        auto_mute_threshold: int = 3,
+    ) -> dict[str, Any]:
+        addr = sender_email.strip().lower()
+        domain = addr.split("@", 1)[1] if "@" in addr else ""
+        now = _now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sender_feedback WHERE sender_email = ?", (addr,)
+            ).fetchone()
+            dismissed = int(row["dismissed_count"]) if row else 0
+            acted = int(row["acted_count"]) if row else 0
+            consec = int(row["consecutive_dismissals"]) if row else 0
+            muted = int(row["muted"]) if row else 0
+            muted_reason = str(row["muted_reason"]) if row else ""
+
+            if outcome == "dismissed":
+                dismissed += 1
+                consec += 1
+                if consec >= auto_mute_threshold and acted == 0:
+                    muted = 1
+                    muted_reason = f"auto_muted_after_{consec}_consecutive_dismissals"
+            elif outcome == "acted":
+                acted += 1
+                consec = 0
+                muted = 0
+                muted_reason = ""
+
+            conn.execute(
+                """
+                INSERT INTO sender_feedback (
+                    sender_email, domain, dismissed_count, acted_count,
+                    consecutive_dismissals, muted, muted_reason, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sender_email) DO UPDATE SET
+                    domain = excluded.domain,
+                    dismissed_count = excluded.dismissed_count,
+                    acted_count = excluded.acted_count,
+                    consecutive_dismissals = excluded.consecutive_dismissals,
+                    muted = excluded.muted,
+                    muted_reason = excluded.muted_reason,
+                    updated_at = excluded.updated_at
+                """,
+                (addr, domain, dismissed, acted, consec, muted, muted_reason, now),
+            )
+            out = conn.execute(
+                "SELECT * FROM sender_feedback WHERE sender_email = ?", (addr,)
+            ).fetchone()
+            return dict(out) if out else {}
+
+    def list_muted_senders(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT sender_email FROM sender_feedback WHERE muted = 1"
+            ).fetchall()
+        return {str(r["sender_email"]).lower() for r in rows}
+
+    def set_sender_muted(self, sender_email: str, *, muted: bool, reason: str = "") -> bool:
+        addr = sender_email.strip().lower()
+        domain = addr.split("@", 1)[1] if "@" in addr else ""
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sender_feedback (
+                    sender_email, domain, dismissed_count, acted_count,
+                    consecutive_dismissals, muted, muted_reason, updated_at
+                )
+                VALUES (?, ?, 0, 0, 0, ?, ?, ?)
+                ON CONFLICT(sender_email) DO UPDATE SET
+                    muted = excluded.muted,
+                    muted_reason = excluded.muted_reason,
+                    consecutive_dismissals = CASE WHEN excluded.muted = 0 THEN 0 ELSE sender_feedback.consecutive_dismissals END,
+                    updated_at = excluded.updated_at
+                """,
+                (addr, domain, 1 if muted else 0, reason or ("manual_mute" if muted else ""), now),
+            )
+            return True
+
+    def list_sender_feedback(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM sender_feedback
+                ORDER BY muted DESC, dismissed_count DESC, acted_count DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def feedback_prompt_summary(self, max_signals: int = 15) -> list[dict[str, Any]]:
+        """Compact sender preference signals for Stage 2 Gemini 4 soft calibration."""
+        if max_signals <= 0:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT sender_email, domain, dismissed_count, acted_count, consecutive_dismissals, muted
+                FROM sender_feedback
+                WHERE dismissed_count > 0 OR acted_count > 0
+                ORDER BY (dismissed_count + acted_count) DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (max_signals,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ── Resumable Multi-Year History Audit ──────────────────────────────────
+
+    def has_history_audit_thread(
+        self, run_key: str, direction: str, account: str, thread_id_hex: str
+    ) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM history_audit_items
+                WHERE run_key = ? AND direction = ? AND account = ? AND thread_id_hex = ?
+                """,
+                (run_key, direction, account, thread_id_hex.lower()),
+            ).fetchone()
+            return row is not None
+
+    def upsert_history_audit_item(
+        self,
+        *,
+        run_key: str,
+        direction: str,
+        account: str,
+        thread_id_hex: str,
+        message_id: str,
+        subject: str,
+        counterparty: str,
+        date_iso: str,
+        last_sent_to_contact_iso: str,
+        gmail_url: str,
+        topic: str,
+        priority: str,
+        is_actionable: bool,
+        category: str,
+        reason: str,
+        suggested_angle: str,
+        snippet: str,
+    ) -> int:
+        now = _now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO history_audit_items (
+                    run_key, direction, account, thread_id_hex, message_id, subject,
+                    counterparty, date_iso, last_sent_to_contact_iso, gmail_url, topic,
+                    priority, is_actionable, category, reason, suggested_angle, snippet,
+                    status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                ON CONFLICT(run_key, direction, account, thread_id_hex) DO UPDATE SET
+                    last_sent_to_contact_iso = excluded.last_sent_to_contact_iso,
+                    topic = excluded.topic,
+                    priority = excluded.priority,
+                    is_actionable = excluded.is_actionable,
+                    category = excluded.category,
+                    reason = excluded.reason,
+                    suggested_angle = excluded.suggested_angle,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    run_key,
+                    direction,
+                    account,
+                    thread_id_hex.lower(),
+                    message_id,
+                    subject,
+                    counterparty,
+                    date_iso,
+                    last_sent_to_contact_iso,
+                    gmail_url,
+                    topic,
+                    priority,
+                    1 if is_actionable else 0,
+                    category,
+                    reason,
+                    suggested_angle,
+                    snippet[:500],
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT id FROM history_audit_items
+                WHERE run_key = ? AND direction = ? AND account = ? AND thread_id_hex = ?
+                """,
+                (run_key, direction, account, thread_id_hex.lower()),
+            ).fetchone()
+            return int(row["id"]) if row else int(cur.lastrowid)
+
+    def list_history_audit_items(
+        self,
+        run_key: str,
+        *,
+        actionable_only: bool = True,
+        direction: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        clauses = ["run_key = ?"]
+        params: list[Any] = [run_key]
+        if actionable_only:
+            clauses.append("is_actionable = 1")
+        if direction:
+            clauses.append("direction = ?")
+            params.append(direction)
+        where = " AND ".join(clauses)
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM history_audit_items
+                WHERE {where}
+                ORDER BY
+                    CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                    date_iso DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["is_actionable"] = bool(d["is_actionable"])
+            out.append(d)
+        return out
+
+    def get_history_audit_item(self, audit_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM history_audit_items WHERE id = ?", (audit_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["is_actionable"] = bool(d["is_actionable"])
+        return d
+
+    def update_history_audit_status(self, audit_id: int, status: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE history_audit_items SET status = ?, updated_at = ? WHERE id = ?",
+                (status, _now_iso(), audit_id),
             )
             return cur.rowcount > 0
 

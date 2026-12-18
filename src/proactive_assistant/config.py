@@ -122,6 +122,8 @@ class ScannerConfig(BaseModel):
     dispatch_tags: list[str] = Field(default_factory=lambda: ["proactive", "assistant"])
     continue_existing_thread: bool = True
     assign_topic_group: bool = True
+    auto_resolve_external_replies: bool = True
+    auto_archive_resolved_conversations: bool = True
     default_topic: str = "general"
     topics: list[TopicRule] = Field(default_factory=default_topic_rules)
 
@@ -166,6 +168,9 @@ class EmailConfig(BaseModel):
     waiting_min_days: int = Field(default=3, ge=1, le=30)
     waiting_max_days: int = Field(default=14, ge=2, le=60)
     max_waiting_threads_per_account: int = Field(default=15, ge=1, le=50)
+    extract_pdf_attachments: bool = True
+    max_pdf_attachment_bytes: int = Field(default=10_000_000, ge=100_000, le=25_000_000)
+    max_pdfs_per_message: int = Field(default=2, ge=1, le=5)
     ignored_senders: list[str] = Field(
         default_factory=lambda: [
             "noreply@",
@@ -233,6 +238,17 @@ class LocalDropConfig(BaseModel):
     max_file_bytes: int = Field(default=15_000_000, ge=10_000, le=50_000_000)
 
 
+class DeadlineConfig(BaseModel):
+    enabled: bool = True
+    nudge_hours: list[int] = Field(default_factory=lambda: [48, 24])
+
+
+class FeedbackConfig(BaseModel):
+    enabled: bool = True
+    auto_mute_threshold: int = Field(default=3, ge=2, le=20)
+    max_prompt_signals: int = Field(default=15, ge=0, le=40)
+
+
 class GoogleWorkspaceConfig(BaseModel):
     enabled: bool = False
     account_email: str = ""
@@ -252,6 +268,8 @@ class AppConfig(BaseModel):
     email: EmailConfig = Field(default_factory=EmailConfig)
     google_workspace: GoogleWorkspaceConfig = Field(default_factory=GoogleWorkspaceConfig)
     local_drop: LocalDropConfig = Field(default_factory=LocalDropConfig)
+    deadlines: DeadlineConfig = Field(default_factory=DeadlineConfig)
+    feedback: FeedbackConfig = Field(default_factory=FeedbackConfig)
 
     def resolved_db_path(self) -> Path:
         override = os.environ.get("PROACTIVE_ASSISTANT_DB")

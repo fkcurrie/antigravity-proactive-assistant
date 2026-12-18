@@ -23,6 +23,12 @@ Official Google Workspace plugins (`gmail`, `gdrive`, `gdocs`, `gsheets`, `gcale
 - **Two-stage noise elimination**:
   1. **Deterministic Stage 1**: Skips self-replied threads, threads where you already started a draft (`[Gmail]/Drafts` collision guard), `List-Unsubscribe`/auto-submitted mail, OTPs, configurable subject/sender regexes, self-only Drive edits, and all-day/declined/solo Calendar blocks.
   2. **Zero-Tool Gemini 4 Stage 2** (optional): Structured-JSON batch triage (`gemini-4-argon` with `gemini-4-neon` fallback, wrapped in per-run random-nonce XML delimiters) filters out routine FYIs, acknowledgements, and cold outreach before spawning a full conversation.
+- **Intelligent self-maintenance & deep email workflows**:
+  - **Email PDF attachment OCR**: Automatically extracts text (with `tesseract` OCR fallback) from incoming PDF attachments (invoices, quotes, contracts, permits) for both Stage 2 pre-classification and `get_email_thread`.
+  - **External-reply auto-resolution**: Detects when you reply to a tracked thread from your phone or Gmail web, marks the SQLite item and linked deadlines `done`, records positive sender feedback, and auto-archives the Antigravity sidebar chat (never deleting Gmail drafts).
+  - **Commitment & deadline tracker**: Extracts hard due dates/expiries into SQLite and appends concise 48h and 24h reminders into the existing thread conversation — staying strictly read-only on Google Calendar.
+  - **Self-tuning feedback loop**: Feeds recent dismiss/acted-on sender signals into Stage 2 Gemini 4 immediately, and reversibly mutes a sender in Stage 1 after 3+ consecutive dismissals with zero replies (`proactive-assistant feedback`).
+  - **Resumable multi-year obligations audit** (`proactive-assistant audit-history --years 5 --focus obligations`): Sweeps `[Gmail]/All Mail` across accounts for both *You Owe a Reply* and *Waiting on Them*, cross-checked against 5 years of `Sent` headers, writing a single ranked Markdown report so you can cherry-pick specific items to draft (`audit-draft <id>`) with zero sidebar flood.
 - **Four zero-extra-account proactive workflows**:
   - **Stale "Waiting-on-Reply" follow-ups**: Scans sent threads (default 3–14 days old) where the counterparty hasn't replied, skips Calendar RSVPs and polite closings via Stage 1 + Stage 2 Gemini 4, and stages concise nudge drafts.
   - **Post-meeting notes & action extraction**: Automatically detects Google Meet / Gemini notes Docs in Drive (even when self-owned) and extracts decisions, action items, owners, and follow-up drafts.
@@ -129,8 +135,10 @@ User configuration lives at `~/.config/agy-proactive-assistant/config.yaml` (`06
 - `scanner.poll_interval_seconds` (default `900` = 15 min)
 - `scanner.max_dispatches_per_cycle` (default `3`) & `max_dispatches_per_day` (default `15`)
 - `scanner.quiet_hours_start` / `quiet_hours_end` (default `23`–`7` local time)
-- `scanner.continue_existing_thread` (default `true`) & `scanner.assign_topic_group` (default `true`)
+- `scanner.continue_existing_thread` (default `true`), `scanner.assign_topic_group` (default `true`), `scanner.auto_resolve_external_replies` (default `true`), & `scanner.auto_archive_resolved_conversations` (default `true`)
 - `scanner.topics` (custom topic slugs with keyword, sender-domain, or source rules; also passed to the Gemini 4 pre-classifier)
+- `email.extract_pdf_attachments` (default `true`, `max_pdf_attachment_bytes: 10000000`, `max_pdfs_per_message: 2`)
+- `deadlines.enabled` (default `true`, `nudge_hours: [48, 24]`) & `feedback.enabled` (default `true`, `auto_mute_threshold: 3`)
 - `email.skip_if_draft_exists` (default `true`), `email.deduplicate_across_accounts` (default `true`), & `email.scan_waiting_sent` (default `true`, `waiting_min_days: 3`, `waiting_max_days: 14`)
 - `email.ignore_subject_patterns` & `email.ignore_sender_patterns` (custom regex ignore lists)
 - `google_workspace.drive.scan_meeting_notes` (default `true`) & `drop_folder_names` (default `["Proactive Inbox"]`)

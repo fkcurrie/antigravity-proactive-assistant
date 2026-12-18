@@ -46,6 +46,8 @@ class EmailMessageSummary(BaseModel):
     auto_submitted: str = ""
     precedence: str = ""
     attachment_names: list[str] = Field(default_factory=list)
+    pdf_attachments_text: str = ""
+    pdf_attachments_ocr: bool = False
     size_bytes: int = 0
 
 
@@ -161,5 +163,7 @@ class ScanSummary(BaseModel):
     skipped_dedupe: int = 0
     skipped_filtered: int = 0
     skipped_rate_limit: int = 0
+    auto_resolved: int = 0
+    deadline_nudges: int = 0
     errors: list[str] = Field(default_factory=list)
     dispatched_items: list[dict[str, Any]] = Field(default_factory=list)

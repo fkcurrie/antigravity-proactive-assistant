@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-proactive-assistant"
-version = "1.2.0"
+version = "1.3.0"
 description = "Local-first Antigravity plugin, background sidecar scanner, and read/draft MCP server for proactive Gmail, Google Drive/Docs/PDFs, Calendar, and drop-folder action items."
 readme = "README.md"
 license = "Apache-2.0"

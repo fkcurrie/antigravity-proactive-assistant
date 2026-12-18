@@ -77,6 +77,7 @@ def evaluate_email_thread(
     cfg: AppConfig,
     *,
     existing_draft_thread_ids: set[str] | None = None,
+    muted_senders: set[str] | None = None,
 ) -> FilterDecision:
     """Decide whether an email thread warrants deep research & draft preparation."""
     msg = thread.latest_message
@@ -90,6 +91,10 @@ def evaluate_email_thread(
         and thread.thread_id_hex.lower() in existing_draft_thread_ids
     ):
         return FilterDecision(keep=False, reason="existing_draft_present")
+
+    # 0b. Skip senders reversibly muted via the self-tuning feedback loop
+    if muted_senders and sender_email in muted_senders:
+        return FilterDecision(keep=False, reason=f"feedback_muted_sender:{sender_email}")
 
     # 1. Skip threads where the user already sent the most recent message
     if sender_email in own_emails:
@@ -128,7 +133,7 @@ def evaluate_email_thread(
         return FilterDecision(keep=False, reason="bulk_or_receipt_subject")
 
     # 5. Compute priority & recommended action
-    combined = f"{thread.subject}\n{msg.body_text[:1500]}"
+    combined = f"{thread.subject}\n{msg.body_text[:1500]}\n{msg.pdf_attachments_text[:1000]}"
     if URGENT_RE.search(combined):
         priority = Priority.HIGH
     elif QUESTION_RE.search(combined) or thread.message_count > 1 or msg.attachment_names:
@@ -177,6 +182,8 @@ def evaluate_email_thread(
             "date_iso": msg.date_iso,
             "message_count": thread.message_count,
             "attachment_names": msg.attachment_names,
+            "pdf_attachments_text": msg.pdf_attachments_text[:3000],
+            "pdf_attachments_ocr": msg.pdf_attachments_ocr,
             "snippet": msg.snippet[:500],
             "body_preview": msg.body_text[:3000],
         },

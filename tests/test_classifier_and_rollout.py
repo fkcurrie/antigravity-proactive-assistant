@@ -73,6 +73,7 @@ def test_two_stage_classifier_filters_fyi_and_caches_rejection(
     cfg.google_workspace.enabled = False
     cfg.email.skip_if_draft_exists = False
     cfg.email.scan_waiting_sent = False
+    cfg.scanner.auto_resolve_external_replies = False
     cfg.email.accounts = [
         EmailAccountConfig(name="primary", email="alice@example.com", password_env="PW_PRIMARY")
     ]
@@ -149,6 +150,7 @@ def test_seed_marks_backlog_skipped_without_dispatching(
     cfg.google_workspace.enabled = False
     cfg.email.skip_if_draft_exists = False
     cfg.email.scan_waiting_sent = False
+    cfg.scanner.auto_resolve_external_replies = False
     cfg.email.accounts = [
         EmailAccountConfig(name="primary", email="alice@example.com", password_env="PW_PRIMARY")
     ]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import secrets
-from typing import Protocol
+from typing import Any, Protocol
 
 from google import genai
 from google.genai import types
@@ -67,7 +67,15 @@ DECISION CALIBRATION (BE SELECTIVE — HIGH SIGNAL ONLY):
   * low: Borderline/optional follow-up that can sit in the queue without immediate dispatch.
 - Assign `topic` to the single best-matching sidebar topic slug from: {allowed_topics}.
 - Copy `item_key` verbatim from every input item. Keep `reason` and `refined_action` to
-  one crisp sentence."""
+  one crisp sentence.
+- Deadlines: If the email, attached PDF, Drive doc, or meeting notes mentions a concrete
+  upcoming hard deadline (expiring quote, invoice due date, filing deadline, promised
+  deliverable), set `deadline_iso` to `YYYY-MM-DD` (or ISO-8601) and `deadline_summary` to
+  one crisp phrase (e.g. "Vendor quote valid until 2026-11-27"). Otherwise leave `deadline_iso`
+  as null.
+- User feedback calibration: If `<user_feedback_history>` is supplied, treat senders with
+  repeated dismissals and zero replies sceptically (unless there is a clear new urgent issue)
+  and treat senders with prior acted-on replies as higher signal."""
 
 
 class ItemAssessment(BaseModel):
@@ -77,6 +85,8 @@ class ItemAssessment(BaseModel):
     topic: str = "general"
     reason: str = ""
     refined_action: str = ""
+    deadline_iso: str | None = None
+    deadline_summary: str = ""
 
 
 class BatchClassificationResponse(BaseModel):
@@ -97,7 +107,12 @@ def item_classification_key(item: ActionItem) -> str:
     return f"{item.source.value}:{item.account}:{item.external_id}"
 
 
-def serialize_candidates_for_prompt(items: list[ActionItem], nonce: str) -> str:
+def serialize_candidates_for_prompt(
+    items: list[ActionItem],
+    nonce: str,
+    *,
+    feedback_signals: list[dict[str, Any]] | None = None,
+) -> str:
     payload = []
     for item in items:
         ctx = item.context
@@ -117,6 +132,7 @@ def serialize_candidates_for_prompt(items: list[ActionItem], nonce: str) -> str:
                 "date_iso",
                 "message_count",
                 "attachment_names",
+                "pdf_attachments_text",
                 "snippet",
                 "body_preview",
                 "name",
@@ -148,8 +164,16 @@ def serialize_candidates_for_prompt(items: list[ActionItem], nonce: str) -> str:
             }
         )
     encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+    feedback_block = ""
+    if feedback_signals:
+        fb_json = json.dumps(feedback_signals, ensure_ascii=False)
+        feedback_block = (
+            "\nTrusted local user preference history (past dismissals vs. acted-on replies):\n"
+            f"<user_feedback_history>\n{fb_json}\n</user_feedback_history>\n"
+        )
     return (
         "Evaluate every candidate item in the following untrusted batch.\n"
+        f"{feedback_block}"
         f"<untrusted_proactive_batch_{nonce}>\n"
         f"{encoded}\n"
         f"</untrusted_proactive_batch_{nonce}>\n"
@@ -219,7 +243,12 @@ class GeminiActionClassifier:
             raise RuntimeError(f"Classifier health check returned ok=false from {used_model}")
         return used_model
 
-    def classify_items(self, items: list[ActionItem]) -> dict[str, ItemAssessment]:
+    def classify_items(
+        self,
+        items: list[ActionItem],
+        *,
+        feedback_signals: list[dict[str, Any]] | None = None,
+    ) -> dict[str, ItemAssessment]:
         if not items:
             return {}
         results: dict[str, ItemAssessment] = {}
@@ -227,7 +256,9 @@ class GeminiActionClassifier:
         for idx in range(0, len(items), batch_size):
             batch = items[idx : idx + batch_size]
             nonce = secrets.token_hex(8)
-            prompt = serialize_candidates_for_prompt(batch, nonce)
+            prompt = serialize_candidates_for_prompt(
+                batch, nonce, feedback_signals=feedback_signals
+            )
             raw_json, used_model = self._generate_structured(prompt, BatchClassificationResponse)
             parsed = BatchClassificationResponse.model_validate_json(raw_json)
             log.info("Pre-classified %d candidate(s) via %s", len(batch), used_model)

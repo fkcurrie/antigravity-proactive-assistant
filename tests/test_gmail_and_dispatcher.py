@@ -136,6 +136,7 @@ def test_scan_cycle_dedupes_forwarded_mail_across_accounts_and_caps_rate(
     cfg.classifier.enabled = False
     cfg.email.skip_if_draft_exists = False
     cfg.email.scan_waiting_sent = False
+    cfg.scanner.auto_resolve_external_replies = False
     cfg.email.draft_account = "alice@example.com"
     cfg.email.accounts = [
         EmailAccountConfig(name="work", email="alice@example.com", password_env="PW_WORK"),

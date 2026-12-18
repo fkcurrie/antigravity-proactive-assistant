@@ -32,8 +32,9 @@ Aim to complete each background proactive item within **~8–12 tool calls (~60 
 ## Execution Playbook by Source
 
 ### 1. Actionable Email & Stale "Waiting-on-Reply" Follow-Ups (`source = email`)
-1. **Gather full thread context**: Call `get_email_thread(thread_id_hex=..., account=...)` so you see the full conversation, not just the preview snippet.
+1. **Gather full thread context**: Call `get_email_thread(thread_id_hex=..., account=...)` so you see the full conversation — including any automatically extracted PDF attachment text (`pdf_attachments_text`, with scanned OCR fallback).
    - If the item is a **waiting-on-reply follow-up** (`followup_mode` — the user's last sent message has gone unanswered for several days), first double-check via `search_mail` that the recipient did not reply on a separate thread or under a different subject.
+   - If the item is a **48h/24h deadline nudge**, check read-only whether the user already replied or paid; if closed, mark `status="done"`, otherwise refresh the draft clearly highlighting the exact due date/amount.
 2. **Correlate supporting sources**:
    - Use `search_mail` if earlier threads with the same contact, vendor, quote number, or reference ID exist.
    - Use `search_drive_files` / `get_drive_file_content` if the email references a shared doc, spreadsheet, PDF estimate, or presentation.

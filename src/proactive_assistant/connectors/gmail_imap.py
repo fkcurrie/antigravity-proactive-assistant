@@ -16,6 +16,7 @@ from typing import Any
 
 from proactive_assistant.config import AppConfig, EmailAccountConfig, resolve_secret_env
 from proactive_assistant.models import EmailMessageSummary, EmailThreadSnapshot
+from proactive_assistant.pdf_extract import extract_pdf_text_from_bytes
 
 MAX_FULL_FETCH_BYTES = 1_500_000  # Size-gate multi-MB attachments during scans
 
@@ -113,6 +114,50 @@ def extract_body_and_attachments(msg: Message) -> tuple[str, list[str]]:
     else:
         body = ""
     return body, attachments
+
+
+def extract_pdf_attachments_from_message(
+    msg: Message,
+    *,
+    max_pdfs: int = 2,
+    max_pdf_bytes: int = 10_000_000,
+    max_chars: int = 5000,
+) -> tuple[str, bool]:
+    """Extract text (with scanned OCR fallback) from PDF attachments on a MIME message."""
+    if not msg.is_multipart() and msg.get_content_type() != "application/pdf":
+        return "", False
+
+    chunks: list[str] = []
+    any_ocr = False
+    processed = 0
+
+    for part in msg.walk():
+        if processed >= max_pdfs:
+            break
+        ctype = (part.get_content_type() or "").lower()
+        raw_name = part.get_filename()
+        filename = decode_mime_header(raw_name) if raw_name else ""
+        is_pdf = ctype == "application/pdf" or filename.lower().endswith(".pdf")
+        if not is_pdf:
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload or len(payload) > max_pdf_bytes:
+            continue
+        processed += 1
+        text, used_ocr = extract_pdf_text_from_bytes(
+            payload,
+            filename=filename or f"attachment_{processed}.pdf",
+            max_pages=6,
+            max_chars=max_chars,
+        )
+        if text.strip():
+            any_ocr = any_ocr or used_ocr
+            label = filename or f"attachment_{processed}.pdf"
+            tag = " (OCR)" if used_ocr else ""
+            chunks.append(f"[PDF Attachment: {label}{tag}]\n{text.strip()}")
+
+    combined = "\n\n".join(chunks).strip()
+    return combined[:max_chars], any_ocr
 
 
 def build_reply_draft_message(
@@ -216,10 +261,30 @@ def _parse_date_iso(raw_date: str | None) -> str:
 
 
 def _fetch_message_summary(
-    conn: imaplib.IMAP4_SSL, uid: str, size_bytes: int
+    conn: imaplib.IMAP4_SSL,
+    uid: str,
+    size_bytes: int,
+    *,
+    extract_pdfs: bool = False,
+    max_pdf_bytes: int = 10_000_000,
+    max_pdfs: int = 2,
 ) -> EmailMessageSummary | None:
-    # Size-gate oversized messages (e.g., multi-MB architectural PDFs) to headers + part 1
-    if size_bytes > MAX_FULL_FETCH_BYTES:
+    pdf_text = ""
+    pdf_ocr = False
+    should_full_fetch = size_bytes <= MAX_FULL_FETCH_BYTES
+    if not should_full_fetch and extract_pdfs and size_bytes <= max_pdf_bytes:
+        typ_bs, bs_rows = conn.uid("FETCH", uid, "(BODYSTRUCTURE)")
+        if typ_bs == "OK" and bs_rows:
+            raw_bs = b" ".join(
+                (row[0] if isinstance(row, tuple) else row)
+                for row in bs_rows
+                if isinstance(row, (bytes, tuple))
+            ).upper()
+            if b"PDF" in raw_bs:
+                should_full_fetch = True
+
+    # Size-gate oversized non-PDF messages (e.g., giant media) to headers + part 1
+    if not should_full_fetch:
         typ, data = conn.uid("FETCH", uid, "(BODY.PEEK[HEADER] BODY.PEEK[1])")
         if typ != "OK" or not data:
             return None
@@ -249,6 +314,12 @@ def _fetch_message_summary(
             return None
         msg = email.message_from_bytes(raw_bytes)
         body_text, attachments = extract_body_and_attachments(msg)
+        if extract_pdfs:
+            pdf_text, pdf_ocr = extract_pdf_attachments_from_message(
+                msg,
+                max_pdfs=max_pdfs,
+                max_pdf_bytes=max_pdf_bytes,
+            )
 
     sender_full = decode_mime_header(msg.get("From"))
     _, sender_email = parseaddr(sender_full)
@@ -269,6 +340,8 @@ def _fetch_message_summary(
         auto_submitted=(msg.get("Auto-Submitted") or "").strip(),
         precedence=(msg.get("Precedence") or "").strip(),
         attachment_names=attachments,
+        pdf_attachments_text=pdf_text,
+        pdf_attachments_ocr=pdf_ocr,
         size_bytes=size_bytes,
     )
 
@@ -339,7 +412,14 @@ def scan_account_threads(
         for thr_dec, msg_entries in ordered_threads:
             msg_entries.sort(key=lambda x: x[0])
             latest_uid, latest_size, latest_labels = msg_entries[-1]
-            summary = _fetch_message_summary(conn, str(latest_uid), latest_size)
+            summary = _fetch_message_summary(
+                conn,
+                str(latest_uid),
+                latest_size,
+                extract_pdfs=cfg.email.extract_pdf_attachments,
+                max_pdf_bytes=cfg.email.max_pdf_attachment_bytes,
+                max_pdfs=cfg.email.max_pdfs_per_message,
+            )
             if summary is None:
                 continue
             hex_id, url = gmail_thread_url(account.email, thr_dec)
@@ -399,7 +479,14 @@ def get_thread_messages(
 
         messages: list[dict[str, Any]] = []
         for uid in uids:
-            summary = _fetch_message_summary(conn, uid, size_map.get(uid, 0))
+            summary = _fetch_message_summary(
+                conn,
+                uid,
+                size_map.get(uid, 0),
+                extract_pdfs=cfg.email.extract_pdf_attachments,
+                max_pdf_bytes=cfg.email.max_pdf_attachment_bytes,
+                max_pdfs=cfg.email.max_pdfs_per_message,
+            )
             if summary:
                 messages.append(summary.model_dump())
 
@@ -667,6 +754,84 @@ def list_draft_thread_ids(
             if m:
                 found.add(f"{int(m.group(1)):x}".lower())
         return found
+    finally:
+        _safe_close(conn)
+
+
+def check_thread_resolutions(
+    account: EmailAccountConfig,
+    cfg: AppConfig,
+    tracked_threads: list[tuple[str, str, bool]],
+) -> dict[str, dict[str, Any]]:
+    """Read-only check whether tracked threads were resolved externally (user or counterparty replied).
+
+    Args:
+        tracked_threads: list of `(thread_id_hex, tracked_latest_uid, is_followup_mode)`.
+    Returns:
+        Mapping of `thread_id_hex.lower()` -> `{"resolved": True, "reason": ..., "latest_sender": ...}`
+        for threads where a newer reply resolved the pending action.
+    """
+    if not tracked_threads:
+        return {}
+    own_emails = cfg.user_identity.own_emails_lower()
+    own_emails.add(account.email.strip().lower())
+
+    resolved: dict[str, dict[str, Any]] = {}
+    conn = _open_imap(account, cfg)
+    try:
+        special = discover_special_folders(conn)
+        folder = special.get(r"\All", "[Gmail]/All Mail")
+        typ, _ = conn.select(f'"{folder}"', readonly=True)
+        if typ != "OK":
+            return {}
+
+        for thr_hex, tracked_uid_str, is_followup in tracked_threads:
+            try:
+                thr_dec = str(int(thr_hex, 16)) if not thr_hex.isdigit() else thr_hex
+            except ValueError:
+                continue
+            typ, sdata = conn.uid("SEARCH", "X-GM-THRID", thr_dec)
+            if typ != "OK" or not sdata or not sdata[0]:
+                continue
+            uids = [int(u) for u in sdata[0].decode("ascii", errors="ignore").split() if u.isdigit()]
+            if not uids:
+                continue
+            uids.sort()
+            latest_uid = uids[-1]
+            tracked_uid = int(tracked_uid_str) if tracked_uid_str.isdigit() else 0
+            if tracked_uid and latest_uid <= tracked_uid:
+                continue
+
+            typ, hdata = conn.uid("FETCH", str(latest_uid), "(BODY.PEEK[HEADER.FIELDS (FROM DATE)])")
+            if typ != "OK" or not hdata:
+                continue
+            header_bytes = b""
+            for item in hdata:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    header_bytes = item[1]
+                    break
+            if not header_bytes:
+                continue
+            hdr = email.message_from_bytes(header_bytes)
+            _, latest_sender = parseaddr(decode_mime_header(hdr.get("From")))
+            latest_sender_low = latest_sender.strip().lower()
+            latest_date = _parse_date_iso(hdr.get("Date"))
+
+            if not is_followup and latest_sender_low in own_emails:
+                resolved[thr_hex.lower()] = {
+                    "resolved": True,
+                    "reason": f"external_reply_sent_by_user ({latest_date or 'recent'})",
+                    "latest_sender": latest_sender_low,
+                    "latest_uid": str(latest_uid),
+                }
+            elif is_followup and latest_sender_low and latest_sender_low not in own_emails:
+                resolved[thr_hex.lower()] = {
+                    "resolved": True,
+                    "reason": f"counterparty_replied ({latest_sender_low})",
+                    "latest_sender": latest_sender_low,
+                    "latest_uid": str(latest_uid),
+                }
+        return resolved
     finally:
         _safe_close(conn)
 

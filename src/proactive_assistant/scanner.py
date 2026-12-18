@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from proactive_assistant.config import AppConfig
 from proactive_assistant.connectors.gmail_imap import (
     GmailConfigError,
+    check_thread_resolutions,
     list_draft_thread_ids,
     scan_account_threads,
     scan_waiting_sent_threads,
@@ -19,7 +21,11 @@ from proactive_assistant.connectors.google_workspace import (
     scan_upcoming_calendar_events,
 )
 from proactive_assistant.connectors.local_files import scan_local_drop_folders
-from proactive_assistant.dispatcher import dispatch_action_item
+from proactive_assistant.dispatcher import (
+    archive_conversation_if_available,
+    dispatch_action_item,
+    dispatch_deadline_nudge,
+)
 from proactive_assistant.filters.classifier import (
     ActionClassifier,
     GeminiActionClassifier,
@@ -78,6 +84,150 @@ def _meets_min_priority(priority: Priority, min_priority_str: str) -> bool:
     return priority_rank(priority) <= priority_rank(threshold)
 
 
+def _normalize_deadline_iso(raw_iso: str | None, timezone_name: str) -> str | None:
+    """Normalise YYYY-MM-DD or ISO-8601 into UTC ISO; return None if invalid or long past."""
+    if not raw_iso or not raw_iso.strip():
+        return None
+    text = raw_iso.strip()
+    try:
+        tz = ZoneInfo(timezone_name)
+    except Exception:
+        tz = UTC
+    try:
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            dt = datetime.fromisoformat(f"{text}T17:00:00").replace(tzinfo=tz)
+        else:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz)
+    except ValueError:
+        return None
+    utc_dt = dt.astimezone(UTC)
+    if utc_dt < datetime.now(UTC) - timedelta(hours=48):
+        return None
+    return utc_dt.isoformat()
+
+
+def sync_external_resolutions(
+    cfg: AppConfig,
+    store: StateStore,
+    *,
+    dry_run: bool = False,
+) -> tuple[int, list[str]]:
+    """Detect emails replied to externally, mark SQLite items/deadlines done, and archive sidebar chats."""
+    if not cfg.scanner.auto_resolve_external_replies or not cfg.email.enabled:
+        return 0, []
+
+    active = store.list_active_email_items(limit=100)
+    if not active:
+        return 0, []
+
+    by_account: dict[str, list[dict[str, Any]]] = {}
+    for row in active:
+        acc_email = str(row.get("account") or "").lower()
+        if acc_email:
+            by_account.setdefault(acc_email, []).append(row)
+
+    account_map = {a.email.lower(): a for a in cfg.email.accounts if a.enabled}
+    resolved_count = 0
+    errors: list[str] = []
+
+    for acc_email, rows in by_account.items():
+        acc = account_map.get(acc_email)
+        if acc is None:
+            continue
+        checks: list[tuple[str, str, bool]] = []
+        row_by_thr: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            ctx = row.get("context") or {}
+            thr_hex = str(row.get("external_id") or ctx.get("thread_id_hex") or "").strip().lower()
+            if not thr_hex:
+                continue
+            tracked_uid = str(ctx.get("latest_uid") or "")
+            is_followup = bool(ctx.get("followup_mode", False))
+            checks.append((thr_hex, tracked_uid, is_followup))
+            row_by_thr[thr_hex] = row
+
+        try:
+            res_map = check_thread_resolutions(acc, cfg, checks)
+        except Exception as exc:
+            errors.append(f"auto_resolve[{acc.email}]: {type(exc).__name__}: {exc}")
+            continue
+
+        for thr_hex, info in res_map.items():
+            row = row_by_thr.get(thr_hex)
+            if not row:
+                continue
+            resolved_count += 1
+            if dry_run:
+                continue
+            reason = str(info.get("reason") or "external_reply_detected")
+            store.update_status(
+                int(row["id"]),
+                ItemStatus.DONE,
+                notes=f"auto_resolved: {reason}",
+                record_feedback=cfg.feedback.enabled,
+                auto_mute_threshold=cfg.feedback.auto_mute_threshold,
+            )
+            conv_id = str(row.get("conversation_id") or "")
+            if conv_id and cfg.scanner.auto_archive_resolved_conversations:
+                archive_conversation_if_available(conv_id)
+
+    return resolved_count, errors
+
+
+def process_due_deadlines(
+    cfg: AppConfig,
+    store: StateStore,
+    *,
+    dry_run: bool = False,
+    quiet: bool = False,
+) -> tuple[int, list[str]]:
+    """Trigger 48h and 24h Antigravity conversation nudges for unresolved approaching deadlines."""
+    if not cfg.deadlines.enabled or quiet:
+        return 0, []
+
+    now = datetime.now(UTC)
+    nudged = 0
+    errors: list[str] = []
+    windows = sorted({h for h in cfg.deadlines.nudge_hours if h > 0})
+    if not windows:
+        return 0, []
+
+    for dl in store.list_deadlines(status="open", limit=100):
+        try:
+            due_dt = datetime.fromisoformat(str(dl["due_iso"]).replace("Z", "+00:00"))
+            if due_dt.tzinfo is None:
+                due_dt = due_dt.replace(tzinfo=UTC)
+        except ValueError:
+            continue
+
+        hours_left = (due_dt - now).total_seconds() / 3600.0
+        if hours_left <= 0:
+            continue
+
+        trigger_window: int | None = None
+        if hours_left <= 24 and 24 in windows and not dl.get("nudged_24h"):
+            trigger_window = 24
+        elif hours_left <= 48 and 48 in windows and not dl.get("nudged_48h"):
+            trigger_window = 48
+
+        if trigger_window is None:
+            continue
+
+        res = dispatch_deadline_nudge(dl, trigger_window, cfg, dry_run=dry_run)
+        if dry_run:
+            nudged += 1
+            continue
+        if res.dispatched:
+            store.mark_deadline_nudged(int(dl["id"]), trigger_window)
+            nudged += 1
+        elif res.error:
+            errors.append(f"deadline[#{dl['id']}]: {res.error}")
+
+    return nudged, errors
+
+
 def run_scan_cycle(
     cfg: AppConfig,
     store: StateStore,
@@ -103,6 +253,14 @@ def run_scan_cycle(
     errors: list[str] = []
     candidates: list[ActionItem] = []
     skipped_filtered = 0
+    auto_resolved = 0
+
+    # 0. Auto-resolution sync: detect threads resolved externally before scanning new mail
+    if "email" in active_sources and cfg.scanner.auto_resolve_external_replies:
+        auto_resolved, resolve_errors = sync_external_resolutions(cfg, store, dry_run=dry_run)
+        errors.extend(resolve_errors)
+
+    muted_senders: set[str] = store.list_muted_senders() if cfg.feedback.enabled else set()
 
     # 1. Scan configured Gmail/Workspace IMAP accounts (INBOX + stale waiting-on-reply sent threads)
     if "email" in active_sources and cfg.email.enabled:
@@ -118,7 +276,10 @@ def run_scan_cycle(
                 inbox_thread_ids = {t.thread_id_hex.lower() for t in threads}
                 for thr in threads:
                     decision = evaluate_email_thread(
-                        thr, cfg, existing_draft_thread_ids=existing_drafts
+                        thr,
+                        cfg,
+                        existing_draft_thread_ids=existing_drafts,
+                        muted_senders=muted_senders,
                     )
                     if decision.keep and decision.item is not None:
                         candidates.append(decision.item)
@@ -209,7 +370,17 @@ def run_scan_cycle(
     if use_classifier:
         try:
             active_classifier = classifier or GeminiActionClassifier(cfg)
-            assessments = active_classifier.classify_items(unseen_candidates)
+            fb_signals = (
+                store.feedback_prompt_summary(cfg.feedback.max_prompt_signals)
+                if cfg.feedback.enabled
+                else []
+            )
+            try:
+                assessments = active_classifier.classify_items(
+                    unseen_candidates, feedback_signals=fb_signals
+                )
+            except TypeError:
+                assessments = active_classifier.classify_items(unseen_candidates)
         except Exception as exc:
             errors.append(f"classifier: {type(exc).__name__}: {exc}")
             if not cfg.classifier.fail_open_on_error:
@@ -221,17 +392,22 @@ def run_scan_cycle(
         assessment = assessments.get(key)
         if assessment is not None:
             topic_slug = resolve_topic_slug(item, cfg, classifier_topic=assessment.topic)
+            norm_deadline = _normalize_deadline_iso(assessment.deadline_iso, cfg.timezone)
+            updated_ctx = {
+                **item.context,
+                "topic": topic_slug,
+                "classifier_reason": assessment.reason,
+                "classifier_should_dispatch": assessment.should_dispatch,
+            }
+            if norm_deadline:
+                updated_ctx["deadline_iso"] = norm_deadline
+                updated_ctx["deadline_summary"] = assessment.deadline_summary
             updated = item.model_copy(
                 update={
                     "priority": assessment.priority,
                     "topic": topic_slug,
                     "recommended_action": assessment.refined_action or item.recommended_action,
-                    "context": {
-                        **item.context,
-                        "topic": topic_slug,
-                        "classifier_reason": assessment.reason,
-                        "classifier_should_dispatch": assessment.should_dispatch,
-                    },
+                    "context": updated_ctx,
                 }
             )
             passes = assessment.should_dispatch and _meets_min_priority(
@@ -299,6 +475,19 @@ def run_scan_cycle(
 
         new_actionable += 1
 
+        dl_iso = item.context.get("deadline_iso")
+        if cfg.deadlines.enabled and isinstance(dl_iso, str) and dl_iso:
+            store.upsert_deadline(
+                item_id=item_id,
+                source=item.source.value,
+                account=item.account,
+                external_id=item.external_id,
+                topic=item.topic,
+                title=item.title,
+                due_iso=dl_iso,
+                summary=str(item.context.get("deadline_summary") or item.summary)[:300],
+            )
+
         if not dispatch:
             continue
         if quiet:
@@ -322,6 +511,18 @@ def run_scan_cycle(
         )
         if res.dispatched:
             store.mark_dispatched(item_id, res.conversation_id, notes=f"dispatched via {res.method} [topic:{item.topic}]")
+            if cfg.deadlines.enabled and isinstance(dl_iso, str) and dl_iso and res.conversation_id:
+                store.upsert_deadline(
+                    item_id=item_id,
+                    source=item.source.value,
+                    account=item.account,
+                    external_id=item.external_id,
+                    topic=item.topic,
+                    title=item.title,
+                    due_iso=dl_iso,
+                    summary=str(item.context.get("deadline_summary") or item.summary)[:300],
+                    conversation_id=res.conversation_id,
+                )
             dispatched += 1
             dispatched_items.append(
                 {
@@ -337,6 +538,13 @@ def run_scan_cycle(
         else:
             errors.append(f"dispatch[#{item_id} {item.title}]: {res.error}")
 
+    deadline_nudges = 0
+    if dispatch and not seed:
+        deadline_nudges, dl_errors = process_due_deadlines(
+            cfg, store, dry_run=dry_run, quiet=quiet
+        )
+        errors.extend(dl_errors)
+
     summary = ScanSummary(
         started_at=started_at,
         finished_at=datetime.now(UTC),
@@ -347,6 +555,8 @@ def run_scan_cycle(
         skipped_dedupe=skipped_dedupe,
         skipped_filtered=skipped_filtered,
         skipped_rate_limit=skipped_rate_limit,
+        auto_resolved=auto_resolved,
+        deadline_nudges=deadline_nudges,
         errors=errors,
         dispatched_items=dispatched_items,
     )

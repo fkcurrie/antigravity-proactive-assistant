@@ -113,7 +113,7 @@ def update_item_status(
         draft_ref: Optional clickable Gmail draft URL or artifact path.
         notes: Optional short summary of work completed.
     """
-    _, store = _get_cfg_and_store()
+    cfg, store = _get_cfg_and_store()
     try:
         parsed_status = ItemStatus(status.strip().lower())
     except ValueError:
@@ -125,19 +125,22 @@ def update_item_status(
         parsed_status,
         draft_ref=draft_ref.strip() or None,
         notes=notes.strip() or None,
+        record_feedback=cfg.feedback.enabled,
+        auto_mute_threshold=cfg.feedback.auto_mute_threshold,
     )
     return _to_json({"updated": ok, "item_id": item_id, "status": parsed_status.value})
 
 
 @mcp.tool()
 def get_scanner_status(recent_runs_limit: int = 5) -> str:
-    """Inspect proactive scanner health, recent run telemetry, and 24-hour dispatch count."""
+    """Inspect proactive scanner health, upcoming deadlines, feedback mutes, and 24-hour dispatch count."""
     cfg, store = _get_cfg_and_store()
     all_items = store.list_items(status="all", limit=500)
     by_status: dict[str, int] = {}
     for it in all_items:
         st = str(it.get("status", "unknown"))
         by_status[st] = by_status.get(st, 0) + 1
+    muted = sorted(store.list_muted_senders())
     return _to_json(
         {
             "state_db_path": str(cfg.resolved_db_path()),
@@ -146,6 +149,9 @@ def get_scanner_status(recent_runs_limit: int = 5) -> str:
             "dispatches_last_24h": store.count_dispatches_since(hours=24),
             "max_dispatches_per_day": cfg.scanner.max_dispatches_per_day,
             "items_by_status": by_status,
+            "open_deadlines": store.list_deadlines(status="open", limit=15),
+            "muted_senders_count": len(muted),
+            "muted_senders": muted[:25],
             "recent_runs": store.recent_runs(limit=max(1, min(recent_runs_limit, 25))),
         }
     )
@@ -196,6 +202,8 @@ def get_email_thread(
         for msg in thread.get("messages", []):
             if isinstance(msg.get("body_text"), str) and len(msg["body_text"]) > 3500:
                 msg["body_text"] = msg["body_text"][:3500] + "\n...[truncated]..."
+            if isinstance(msg.get("pdf_attachments_text"), str) and len(msg["pdf_attachments_text"]) > 5000:
+                msg["pdf_attachments_text"] = msg["pdf_attachments_text"][:5000] + "\n...[truncated]..."
             if isinstance(msg.get("snippet"), str):
                 msg["snippet"] = msg["snippet"][:220]
         return _to_json(thread)

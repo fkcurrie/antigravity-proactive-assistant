@@ -36,6 +36,7 @@ from proactive_assistant.connectors.google_workspace import (
 from proactive_assistant.dispatcher import dispatch_action_item
 from proactive_assistant.filters.classifier import GeminiActionClassifier
 from proactive_assistant.filters.topics import resolve_topic_slug
+from proactive_assistant.history_audit import run_history_audit
 from proactive_assistant.models import ActionItem, ItemStatus, Priority, SourceKind
 from proactive_assistant.scanner import run_scan_cycle
 from proactive_assistant.state import StateStore
@@ -322,10 +323,12 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                     dispatch=not args.no_dispatch,
                 )
                 log.info(
-                    "Scan complete: scanned=%s new=%d dispatched=%d deduped=%d filtered=%d rate_limited=%d errors=%d",
+                    "Scan complete: scanned=%s new=%d dispatched=%d auto_resolved=%d deadline_nudges=%d deduped=%d filtered=%d rate_limited=%d errors=%d",
                     summary.scanned_counts,
                     summary.new_actionable,
                     summary.dispatched,
+                    summary.auto_resolved,
+                    summary.deadline_nudges,
                     summary.skipped_dedupe,
                     summary.skipped_filtered,
                     summary.skipped_rate_limit,
@@ -368,6 +371,130 @@ def cmd_queue(args: argparse.Namespace) -> int:
             print(f"     URL: {it['url']}")
         if it.get("conversation_id"):
             print(f"     Conversation: {it['conversation_id']}")
+    return 0
+
+
+def cmd_audit_history(args: argparse.Namespace) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg, _ = load_config(args.config)
+    store = StateStore(cfg.resolved_db_path())
+    out_path = Path(args.output).expanduser() if args.output else None
+    result = run_history_audit(
+        cfg,
+        store,
+        years=args.years,
+        focus=args.focus,
+        max_candidates_per_account=args.max_candidates,
+        batch_size=args.batch_size,
+        output_path=out_path,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if not result["errors"] else 1
+
+
+def cmd_audit_draft(args: argparse.Namespace) -> int:
+    cfg, _ = load_config(args.config)
+    store = StateStore(cfg.resolved_db_path())
+    row = store.get_history_audit_item(args.audit_id)
+    if row is None:
+        print(f"History audit item #{args.audit_id} not found.", file=sys.stderr)
+        return 2
+
+    is_waiting = row["direction"] == "waiting_on_them"
+    item = ActionItem(
+        source=SourceKind.EMAIL,
+        account=row["account"],
+        external_id=row["thread_id_hex"],
+        fingerprint=f"audit-{row['id']}-{row['thread_id_hex']}",
+        title=f"[{'Follow-Up' if is_waiting else 'Audit'}] {row['subject'][:85]}",
+        summary=f"{row['reason'] or row['snippet'][:200]}",
+        priority=Priority(row.get("priority") or "medium"),
+        topic=str(row.get("topic") or cfg.scanner.default_topic),
+        recommended_action=row.get("suggested_angle")
+        or "Read the full Gmail thread, verify whether the obligation is still open, and stage a threaded reply draft (never auto-send).",
+        url=row["gmail_url"],
+        context={
+            "followup_mode": is_waiting,
+            "audit_id": row["id"],
+            "category": row["category"],
+            "account_email": row["account"],
+            "thread_id_hex": row["thread_id_hex"],
+            "subject": row["subject"],
+            "sender": row["counterparty"],
+            "date_iso": row["date_iso"],
+            "last_sent_to_contact_iso": row["last_sent_to_contact_iso"],
+            "snippet": row["snippet"],
+        },
+    )
+    _, item_id = store.upsert_if_changed(item)
+    res = dispatch_action_item(item, item_id, cfg, dry_run=args.dry_run)
+    if res.dispatched:
+        store.mark_dispatched(item_id, res.conversation_id, notes=f"cherry-picked from audit #{row['id']}")
+        store.update_history_audit_status(row["id"], "drafted")
+    print(json.dumps({"audit_id": row["id"], "item_id": item_id, **res.model_dump()}, indent=2))
+    return 0 if (args.dry_run or res.dispatched) else 1
+
+
+def cmd_deadlines(args: argparse.Namespace) -> int:
+    cfg, _ = load_config(args.config)
+    store = StateStore(cfg.resolved_db_path())
+    if args.resolve_id is not None:
+        ok = store.update_deadline_status(args.resolve_id, "resolved")
+        print(json.dumps({"deadline_id": args.resolve_id, "resolved": ok}))
+        return 0 if ok else 2
+    rows = store.list_deadlines(status=args.status, limit=args.limit)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("No tracked deadlines match the filter.")
+        return 0
+    for dl in rows:
+        nudges = []
+        if dl.get("nudged_48h"):
+            nudges.append("48h")
+        if dl.get("nudged_24h"):
+            nudges.append("24h")
+        nudge_str = f" nudged={','.join(nudges)}" if nudges else ""
+        print(
+            f"#{dl['id']:>3} [{dl['status']:<8}] due={str(dl['due_iso'])[:16]} [{dl['topic']}] "
+            f"{dl['title']}{nudge_str}"
+        )
+        if dl.get("summary"):
+            print(f"     {dl['summary']}")
+    return 0
+
+
+def cmd_feedback(args: argparse.Namespace) -> int:
+    cfg, _ = load_config(args.config)
+    store = StateStore(cfg.resolved_db_path())
+    if args.action == "mute":
+        if not args.sender:
+            print("--sender is required for mute.", file=sys.stderr)
+            return 2
+        store.set_sender_muted(args.sender, muted=True, reason="manual_cli_mute")
+        print(f"Muted sender: {args.sender.lower()}")
+        return 0
+    if args.action == "unmute":
+        if not args.sender:
+            print("--sender is required for unmute.", file=sys.stderr)
+            return 2
+        store.set_sender_muted(args.sender, muted=False, reason="manual_cli_unmute")
+        print(f"Unmuted sender: {args.sender.lower()}")
+        return 0
+    rows = store.list_sender_feedback(limit=args.limit)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("No sender feedback signals recorded yet.")
+        return 0
+    for r in rows:
+        flag = "MUTED" if r["muted"] else "active"
+        print(
+            f"[{flag:<6}] {r['sender_email']:<36} dismissed={r['dismissed_count']} "
+            f"acted={r['acted_count']} streak={r['consecutive_dismissals']}"
+        )
     return 0
 
 
@@ -493,6 +620,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_queue.add_argument("--limit", type=int, default=30)
     p_queue.add_argument("--json", action="store_true")
     p_queue.set_defaults(func=cmd_queue)
+
+    p_audit = sub.add_parser(
+        "audit-history",
+        help="Run a resumable multi-year email archaeology audit and write a ranked Markdown report",
+    )
+    p_audit.add_argument("--years", type=int, default=5, help="Lookback window in years (default 5)")
+    p_audit.add_argument(
+        "--focus",
+        choices=["obligations", "relationships", "all"],
+        default="obligations",
+        help="Audit focus profile (default: obligations)",
+    )
+    p_audit.add_argument("--max-candidates", type=int, default=900, help="Max screened candidates per account")
+    p_audit.add_argument("--batch-size", type=int, default=20, help="Gemini 4 classification batch size")
+    p_audit.add_argument("--output", help="Custom output path for the Markdown report")
+    p_audit.set_defaults(func=cmd_audit_history)
+
+    p_adraft = sub.add_parser(
+        "audit-draft",
+        help="Cherry-pick one history audit ID to research and stage a threaded draft in Antigravity",
+    )
+    p_adraft.add_argument("audit_id", type=int, help="Numeric audit ID from the history audit report")
+    p_adraft.add_argument("--dry-run", action="store_true")
+    p_adraft.set_defaults(func=cmd_audit_draft)
+
+    p_dl = sub.add_parser("deadlines", help="List or resolve tracked commitments and deadlines")
+    p_dl.add_argument("--status", default="open", choices=["open", "resolved", "dismissed", "all"])
+    p_dl.add_argument("--resolve-id", type=int, help="Mark a specific deadline ID resolved")
+    p_dl.add_argument("--limit", type=int, default=30)
+    p_dl.add_argument("--json", action="store_true")
+    p_dl.set_defaults(func=cmd_deadlines)
+
+    p_fb = sub.add_parser("feedback", help="Inspect or adjust self-tuning sender feedback and mutes")
+    p_fb.add_argument("action", nargs="?", default="list", choices=["list", "mute", "unmute"])
+    p_fb.add_argument("--sender", help="Sender email address for mute/unmute")
+    p_fb.add_argument("--limit", type=int, default=40)
+    p_fb.add_argument("--json", action="store_true")
+    p_fb.set_defaults(func=cmd_feedback)
 
     p_doc = sub.add_parser("doctor", help="Check config, DB, IMAP accounts, Workspace OAuth, classifier, and Antigravity API")
     p_doc.add_argument("--skip-classifier-check", action="store_true", help="Skip live Gemini 4 health ping")

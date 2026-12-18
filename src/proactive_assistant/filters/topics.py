@@ -24,6 +24,7 @@ def classify_topic_deterministic(item: ActionItem, cfg: AppConfig) -> str:
             str(ctx.get("description") or "")[:1000],
             str(ctx.get("extracted_text_preview") or "")[:1500],
             str(ctx.get("extracted_text") or "")[:1500],
+            str(ctx.get("pdf_attachments_text") or "")[:1500],
         ]
     ).lower()
 

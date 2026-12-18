@@ -30,6 +30,9 @@ scanner:
   continue_existing_thread: true
   # Automatically organise conversations into collapsible sidebar topic groups
   assign_topic_group: true
+  # Auto-resolve queue items & archive sidebar chats when you reply externally
+  auto_resolve_external_replies: true
+  auto_archive_resolved_conversations: true
   default_topic: "general"
   topics:
     - slug: "meetings-prep"
@@ -71,6 +74,10 @@ email:
   waiting_min_days: 3
   waiting_max_days: 14
   max_waiting_threads_per_account: 15
+  # Extract text (+ scanned OCR fallback) from PDF attachments on incoming emails
+  extract_pdf_attachments: true
+  max_pdf_attachment_bytes: 10000000
+  max_pdfs_per_message: 2
   ignored_senders:
     - "noreply@"
     - "no-reply@"
@@ -147,3 +154,14 @@ local_drop:
   lookback_hours: 48
   max_files: 15
   max_file_bytes: 15000000
+
+deadlines:
+  # Extract hard due dates/expiries into SQLite and nudge in-thread 48h & 24h before due
+  enabled: true
+  nudge_hours: [48, 24]
+
+feedback:
+  # Soft Gemini 4 calibration + reversible Stage 1 mute after 3+ consecutive dismissals (0 replies)
+  enabled: true
+  auto_mute_threshold: 3
+  max_prompt_signals: 15

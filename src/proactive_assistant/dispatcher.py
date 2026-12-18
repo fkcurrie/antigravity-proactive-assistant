@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -13,6 +15,12 @@ from typing import Any
 
 from proactive_assistant.config import AppConfig
 from proactive_assistant.models import ActionItem, DispatchResult, SourceKind
+
+log = logging.getLogger("proactive_assistant.dispatcher")
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
 
 
 def build_proactive_prompt(item: ActionItem, item_id: int) -> str:
@@ -143,7 +151,8 @@ def _conversation_tags(item: ActionItem, cfg: AppConfig) -> list[str]:
 
 
 def _ls_post(ls_address: str, csrf_token: str, method: str, body: dict[str, Any], timeout: int = 15) -> dict[str, Any]:
-    url = f"http://{ls_address}/product.v1.ConversationService/{method}"
+    base = ls_address if ls_address.startswith(("http://", "https://")) else f"http://{ls_address}"
+    url = f"{base.rstrip('/')}/product.v1.ConversationService/{method}"
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
@@ -315,6 +324,7 @@ def dispatch_deadline_nudge(
         )
         if res.dispatched:
             return res
+        log.warning("ConversationService/CreateConversation failed (%s); falling back to agentapi", res.error)
 
     return dispatch_via_agentapi(
         title=title,
@@ -485,9 +495,18 @@ def dispatch_via_agentapi(
     if out:
         try:
             parsed = json.loads(out)
-            conv_id = parsed.get("conversationId") or parsed.get("id") or (parsed.get("conversation") or {}).get("id")
+            if isinstance(parsed, dict):
+                conv_id = (
+                    parsed.get("conversationId")
+                    or parsed.get("id")
+                    or (parsed.get("conversation") or {}).get("id")
+                )
         except json.JSONDecodeError:
             conv_id = None
+    if not conv_id:
+        match = _UUID_RE.search(f"{proc.stdout}\n{proc.stderr}")
+        if match:
+            conv_id = match.group(0)
 
     return DispatchResult(
         dispatched=True,
@@ -554,6 +573,7 @@ def dispatch_action_item(
         )
         if res.dispatched:
             return res
+        log.warning("ConversationService/CreateConversation failed (%s); falling back to agentapi", res.error)
 
     fallback = dispatch_via_agentapi(
         title=title,

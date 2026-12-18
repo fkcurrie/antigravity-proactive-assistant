@@ -164,3 +164,18 @@ def test_state_persists_and_filters_topic(tmp_path: Path) -> None:
 
     fin = store.list_items(topic="finance-bills")
     assert [r["id"] for r in fin] == [id2]
+
+
+def test_agentapi_extracts_plain_text_uuid(monkeypatch: pytest.MonkeyPatch) -> None:
+    from proactive_assistant.dispatcher import dispatch_via_agentapi
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "Started conversation 91cf00f1-2bd1-493e-92ce-0ebe120d4358\n"
+        stderr = ""
+
+    monkeypatch.setenv("ANTIGRAVITY_AGENTAPI_EXE", "/usr/bin/fake-ls")
+    monkeypatch.setattr("subprocess.run", lambda *_a, **_kw: _FakeProc())
+    res = dispatch_via_agentapi(title="Test", prompt="Hi", model="pro", project_id="proj-1")
+    assert res.dispatched is True
+    assert res.conversation_id == "91cf00f1-2bd1-493e-92ce-0ebe120d4358"

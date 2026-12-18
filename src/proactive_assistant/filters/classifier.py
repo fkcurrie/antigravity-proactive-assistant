@@ -141,6 +141,7 @@ def serialize_candidates_for_prompt(
                 "message_count",
                 "attachment_names",
                 "pdf_attachments_text",
+                "invoice_fields",
                 "matched_payment",
                 "snippet",
                 "body_preview",

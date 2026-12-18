@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "proactive-assistant",
   "displayName": "Proactive Assistant",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Local-first Chief-of-Staff Antigravity plugin with Sent-mail voice calibration (persona.md & contacts.yaml), Executive Decision Cards, 1-word chat steering, snooze, quiet auto-archiving, PDF OCR, 48h/24h deadline nudges, and multi-year email obligation audits.",
   "logo": "assets/logo.svg",
   "author": {

@@ -40,6 +40,7 @@ from proactive_assistant.history_audit import (
     reconcile_history_audit_payments,
     run_history_audit,
 )
+from proactive_assistant.invoices import run_open_invoices_audit
 from proactive_assistant.models import ActionItem, ItemStatus, Priority, SourceKind
 from proactive_assistant.persona import calibrate_voice_and_contacts
 from proactive_assistant.scanner import run_scan_cycle
@@ -413,6 +414,71 @@ def cmd_audit_reconcile(args: argparse.Namespace) -> int:
     return 0 if not result["errors"] else 1
 
 
+def cmd_invoices(args: argparse.Namespace) -> int:
+    cfg, _ = load_config(args.config)
+    store = StateStore(cfg.resolved_db_path())
+    months = args.months if args.months > 0 else None
+    rows = store.list_invoices(
+        status=args.status,
+        active_months=months,
+        vendor=args.vendor or "",
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("No invoices match the filter. Run `proactive-assistant invoices-audit` to populate the ledger.")
+        return 0
+    for r in rows:
+        amt = f"${r['amount_due']:,.2f}" if r.get("amount_due") is not None else "n/a"
+        rem = f" (rem ${r['amount_remaining']:,.2f})" if r.get("status") == "partial" and r.get("amount_remaining") is not None else ""
+        ref = f" #{r['invoice_number']}" if r.get("invoice_number") else ""
+        print(
+            f"#{r['id']:>3} [{r['status']:<14}] {str(r['invoice_date_iso'])[:10]}  "
+            f"{amt:>10}{rem}  {r['vendor'][:28]}{ref}"
+        )
+        if r.get("match_reason"):
+            print(f"     {r['match_reason']}")
+        if r.get("gmail_url"):
+            print(f"     URL: {r['gmail_url']}")
+    return 0
+
+
+def cmd_invoices_audit(args: argparse.Namespace) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg, _ = load_config(args.config)
+    store = StateStore(cfg.resolved_db_path())
+    out_path = Path(args.output).expanduser() if args.output else None
+    result = run_open_invoices_audit(
+        cfg,
+        store,
+        years=args.years,
+        active_months=args.active_months,
+        focus=args.focus,
+        fetch_pdfs=not args.no_pdfs,
+        refresh_pdfs=args.refresh_pdfs,
+        output_path=out_path,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if not result["errors"] else 1
+
+
+def cmd_invoice_mark_paid(args: argparse.Namespace) -> int:
+    cfg, _ = load_config(args.config)
+    store = StateStore(cfg.resolved_db_path())
+    updated = store.mark_invoice_manual(
+        args.invoice_id,
+        status=args.status,
+        note=args.note or "",
+    )
+    if updated is None:
+        print(f"Invoice ledger item #{args.invoice_id} not found.", file=sys.stderr)
+        return 2
+    print(json.dumps(updated, indent=2))
+    return 0
+
+
 def cmd_audit_draft(args: argparse.Namespace) -> int:
     cfg, _ = load_config(args.config)
     store = StateStore(cfg.resolved_db_path())
@@ -679,6 +745,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_arec.add_argument("--focus", choices=["obligations", "relationships", "all"], default="obligations")
     p_arec.add_argument("--output", help="Custom output path for the reconciled Markdown report")
     p_arec.set_defaults(func=cmd_audit_reconcile)
+
+    p_inv = sub.add_parser("invoices", help="List tracked invoices from the persistent Open Invoices Ledger")
+    p_inv.add_argument(
+        "--status",
+        default="open",
+        choices=["open", "actionable", "unpaid", "partial", "offline_verify", "paid", "dismissed", "all"],
+    )
+    p_inv.add_argument("--months", type=int, default=18, help="Filter to last N months (0 = all years)")
+    p_inv.add_argument("--vendor", help="Filter by vendor name substring")
+    p_inv.add_argument("--limit", type=int, default=60)
+    p_inv.add_argument("--json", action="store_true")
+    p_inv.set_defaults(func=cmd_invoices)
+
+    p_iaud = sub.add_parser(
+        "invoices-audit",
+        help="Extract invoice PDF totals, reconcile 1-to-1 across all email payment rails, and write Open Invoices Ledger",
+    )
+    p_iaud.add_argument("--years", type=int, default=5, help="Lookback window in years (default 5)")
+    p_iaud.add_argument("--active-months", type=int, default=18, help="Active window in months (default 18)")
+    p_iaud.add_argument("--focus", choices=["obligations", "relationships", "all"], default="obligations")
+    p_iaud.add_argument("--no-pdfs", action="store_true", help="Skip fetching missing PDF attachments")
+    p_iaud.add_argument("--refresh-pdfs", action="store_true", help="Re-fetch and re-parse PDFs even if cached in SQLite")
+    p_iaud.add_argument("--output", help="Custom output path for the Markdown Open Invoices Ledger")
+    p_iaud.set_defaults(func=cmd_invoices_audit)
+
+    p_imark = sub.add_parser(
+        "invoice-mark-paid",
+        help="Persistently mark a ledger invoice as paid/dismissed/unpaid (survives future automated scans)",
+    )
+    p_imark.add_argument("invoice_id", type=int, help="Numeric ledger ID from `proactive-assistant invoices`")
+    p_imark.add_argument("--status", default="paid", choices=["paid", "dismissed", "unpaid"])
+    p_imark.add_argument("--note", default="", help="Optional payment reference note (e.g. 'Paid via online banking')")
+    p_imark.set_defaults(func=cmd_invoice_mark_paid)
 
     p_adraft = sub.add_parser(
         "audit-draft",

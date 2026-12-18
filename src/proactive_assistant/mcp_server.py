@@ -132,6 +132,14 @@ def update_item_status(
         record_feedback=cfg.feedback.enabled,
         auto_mute_threshold=cfg.feedback.auto_mute_threshold,
     )
+    # Sync persistent Open Invoices Ledger when a linked invoice item is marked paid/done or dismissed
+    if ok and parsed_status == ItemStatus.DONE:
+        low_notes = notes.strip().lower()
+        if low_notes.startswith(("paid", "manual_paid", "already_paid")):
+            is_manual = low_notes.startswith(("paid", "manual_paid"))
+            store.mark_invoice_by_item_id(item_id, status="paid", note=notes.strip(), manual=is_manual)
+    elif ok and parsed_status == ItemStatus.DISMISSED:
+        store.mark_invoice_by_item_id(item_id, status="dismissed", note=notes.strip(), manual=True)
     archived_conv = False
     if (
         ok
@@ -178,6 +186,12 @@ def get_scanner_status(recent_runs_limit: int = 5) -> str:
         }
         for it in store.list_items(status="snoozed", limit=15)
     ]
+    open_invoices = store.list_invoices(status="open", active_months=18, limit=20)
+    all_invoices = store.list_invoices(status="all", limit=500)
+    inv_counts: dict[str, int] = {}
+    for inv in all_invoices:
+        ist = str(inv.get("status", "unknown"))
+        inv_counts[ist] = inv_counts.get(ist, 0) + 1
     return _to_json(
         {
             "state_db_path": str(cfg.resolved_db_path()),
@@ -189,6 +203,8 @@ def get_scanner_status(recent_runs_limit: int = 5) -> str:
             "max_dispatches_per_day": cfg.scanner.max_dispatches_per_day,
             "items_by_status": by_status,
             "open_deadlines": store.list_deadlines(status="open", limit=15),
+            "open_invoices": open_invoices,
+            "invoices_by_status": inv_counts,
             "snoozed_items": snoozed,
             "muted_senders_count": len(muted),
             "muted_senders": muted[:25],

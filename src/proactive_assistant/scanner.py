@@ -42,6 +42,7 @@ from proactive_assistant.filters.heuristics import (
     is_within_quiet_hours,
 )
 from proactive_assistant.filters.topics import resolve_topic_slug
+from proactive_assistant.invoices import extract_invoice_fields
 from proactive_assistant.models import ActionItem, ItemStatus, Priority, ScanSummary, SourceKind
 from proactive_assistant.payments import (
     PaymentRecord,
@@ -223,6 +224,7 @@ def sync_external_resolutions(
                     record_feedback=cfg.feedback.enabled,
                     auto_mute_threshold=cfg.feedback.auto_mute_threshold,
                 )
+                store.mark_invoice_by_item_id(int(row["id"]), status="paid", note=match.reason)
                 conv_id = str(row.get("conversation_id") or "")
                 if conv_id and cfg.scanner.auto_archive_resolved_conversations:
                     archive_conversation_if_available(conv_id)
@@ -444,7 +446,7 @@ def run_scan_cycle(
         else:
             unseen_candidates.append(item)
 
-    # 4b. Annotate unseen invoice-like candidates with matching recent payment confirmations
+    # 4b. Extract structured invoice metadata & match recent payment confirmations
     if cfg.email.reconcile_invoice_payments and unseen_candidates:
         invoice_candidates = [
             it
@@ -461,27 +463,44 @@ def run_scan_cycle(
                 cfg, lookback=f"{cfg.email.payment_lookback_days}d"
             )
             errors.extend(pay_errs)
-            if recent_payments:
-                enriched: list[ActionItem] = []
-                for it in unseen_candidates:
-                    if it in invoice_candidates:
+            enriched: list[ActionItem] = []
+            for it in unseen_candidates:
+                if it in invoice_candidates:
+                    subj_str = str(it.context.get("subject") or it.title)
+                    cp_str = f"{it.context.get('sender', '')} <{it.context.get('sender_email', '')}>".strip()
+                    inv_date = str(it.context.get("date_iso") or it.context.get("modified_iso") or "")
+                    body_str = str(it.context.get("body_preview") or "")
+                    pdf_str = str(it.context.get("pdf_attachments_text") or it.context.get("extracted_text") or "")
+                    fields = extract_invoice_fields(
+                        subject=subj_str,
+                        counterparty=cp_str,
+                        body_text=body_str,
+                        pdf_text=pdf_str,
+                        invoice_date_iso=inv_date,
+                    )
+                    open_bal = store.get_vendor_open_balance(
+                        fields.vendor_key, exclude_thread_id_hex=it.external_id
+                    )
+                    ctx_upd: dict[str, Any] = {
+                        **it.context,
+                        "invoice_fields": {
+                            **fields.model_dump(),
+                            "vendor_open_balance": open_bal,
+                        },
+                    }
+                    if recent_payments:
                         pm = match_payments_for_invoice(
-                            invoice_date_iso=str(it.context.get("date_iso") or it.context.get("modified_iso") or ""),
-                            counterparty=f"{it.context.get('sender', '')} {it.context.get('sender_email', '')}",
-                            subject=str(it.context.get("subject") or it.title),
-                            body_text=(
-                                f"{it.context.get('body_preview', '')}\n"
-                                f"{it.context.get('pdf_attachments_text', '')}\n"
-                                f"{it.context.get('extracted_text', '')}"
-                            ),
+                            invoice_date_iso=inv_date,
+                            counterparty=cp_str,
+                            subject=subj_str,
+                            body_text=f"{body_str}\n{pdf_str}",
                             payments=recent_payments,
                         )
                         if pm is not None:
-                            it = it.model_copy(
-                                update={"context": {**it.context, "matched_payment": payment_match_summary_dict(pm)}}
-                            )
-                    enriched.append(it)
-                unseen_candidates = enriched
+                            ctx_upd["matched_payment"] = payment_match_summary_dict(pm)
+                    it = it.model_copy(update={"context": ctx_upd})
+                enriched.append(it)
+            unseen_candidates = enriched
 
     # 5. Stage 2: Zero-tool Gemini 4 structured-JSON pre-classifier on unseen candidates
     assessments: dict[str, ItemAssessment] = {}
@@ -590,14 +609,80 @@ def run_scan_cycle(
             continue
 
         if not should_dispatch_item:
+            inv_f = item.context.get("invoice_fields")
+            mp = item.context.get("matched_payment")
+            if isinstance(inv_f, dict) and isinstance(mp, dict) and item.source == SourceKind.EMAIL:
+                store.upsert_invoice(
+                    account=item.account,
+                    thread_id_hex=item.external_id,
+                    message_id=str(item.context.get("latest_message_id") or ""),
+                    item_id=item_id,
+                    vendor=str(inv_f.get("vendor") or item.title),
+                    vendor_email=str(inv_f.get("vendor_email") or ""),
+                    vendor_key=str(inv_f.get("vendor_key") or ""),
+                    subject=str(item.context.get("subject") or item.title),
+                    invoice_number=str(inv_f.get("invoice_number") or ""),
+                    invoice_date_iso=str(item.context.get("date_iso") or datetime.now(UTC).isoformat()),
+                    due_date_iso=str(inv_f.get("due_date_iso") or ""),
+                    amount_due=inv_f.get("amount_due"),
+                    currency=str(inv_f.get("currency") or "CAD"),
+                    payment_instructions=str(inv_f.get("payment_instructions") or ""),
+                    payment_rail_hint=str(inv_f.get("payment_rail_hint") or "email"),
+                    status="paid",
+                    amount_paid=float(mp.get("total_paid") or inv_f.get("amount_due") or 0.0),
+                    amount_remaining=0.0,
+                    match_confidence=str(mp.get("confidence") or "medium"),
+                    match_reason=str(mp.get("reason") or ""),
+                    proof=mp.get("transfers") or [],
+                    gmail_url=item.url,
+                    topic=item.topic,
+                    pdf_extracted=bool(item.context.get("pdf_attachments_text")),
+                )
             store.update_status(item_id, ItemStatus.SKIPPED, notes=f"filtered_by_classifier: {reason}")
             skipped_filtered += 1
             continue
 
         new_actionable += 1
 
+        inv_f = item.context.get("invoice_fields")
         dl_iso = item.context.get("deadline_iso")
+        if isinstance(inv_f, dict) and item.source == SourceKind.EMAIL:
+            inv_due_raw = str(inv_f.get("due_date_iso") or "")
+            if not dl_iso and inv_due_raw:
+                dl_iso = _normalize_deadline_iso(inv_due_raw, cfg.timezone)
+            inv_status = (
+                "offline_verify"
+                if inv_f.get("payment_rail_hint") == "offline_billpay"
+                else "unpaid"
+            )
+            store.upsert_invoice(
+                account=item.account,
+                thread_id_hex=item.external_id,
+                message_id=str(item.context.get("latest_message_id") or ""),
+                item_id=item_id,
+                vendor=str(inv_f.get("vendor") or item.title),
+                vendor_email=str(inv_f.get("vendor_email") or ""),
+                vendor_key=str(inv_f.get("vendor_key") or ""),
+                subject=str(item.context.get("subject") or item.title),
+                invoice_number=str(inv_f.get("invoice_number") or ""),
+                invoice_date_iso=str(item.context.get("date_iso") or datetime.now(UTC).isoformat()),
+                due_date_iso=inv_due_raw,
+                amount_due=inv_f.get("amount_due"),
+                currency=str(inv_f.get("currency") or "CAD"),
+                payment_instructions=str(inv_f.get("payment_instructions") or ""),
+                payment_rail_hint=str(inv_f.get("payment_rail_hint") or "email"),
+                status=inv_status,
+                amount_paid=0.0,
+                amount_remaining=inv_f.get("amount_due"),
+                gmail_url=item.url,
+                topic=item.topic,
+                pdf_extracted=bool(item.context.get("pdf_attachments_text")),
+            )
+
         if cfg.deadlines.enabled and isinstance(dl_iso, str) and dl_iso:
+            dl_summary = str(item.context.get("deadline_summary") or item.summary)[:300]
+            if isinstance(inv_f, dict) and inv_f.get("due_upon_receipt") and not item.context.get("deadline_summary"):
+                dl_summary = f"Invoice due upon receipt — 7-day unpaid check ({inv_f.get('vendor', item.title)})"
             store.upsert_deadline(
                 item_id=item_id,
                 source=item.source.value,
@@ -606,7 +691,7 @@ def run_scan_cycle(
                 topic=item.topic,
                 title=item.title,
                 due_iso=dl_iso,
-                summary=str(item.context.get("deadline_summary") or item.summary)[:300],
+                summary=dl_summary,
             )
 
         if not dispatch:

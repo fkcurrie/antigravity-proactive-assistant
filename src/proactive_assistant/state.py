@@ -118,6 +118,44 @@ CREATE TABLE IF NOT EXISTS history_audit_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_history_audit_run ON history_audit_items(run_key, is_actionable DESC, priority, date_iso DESC);
+
+CREATE TABLE IF NOT EXISTS invoices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL,
+    thread_id_hex TEXT NOT NULL,
+    message_id TEXT NOT NULL DEFAULT '',
+    item_id INTEGER,
+    audit_id INTEGER,
+    vendor TEXT NOT NULL,
+    vendor_email TEXT NOT NULL DEFAULT '',
+    vendor_key TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL,
+    invoice_number TEXT NOT NULL DEFAULT '',
+    invoice_date_iso TEXT NOT NULL,
+    due_date_iso TEXT NOT NULL DEFAULT '',
+    amount_due REAL,
+    currency TEXT NOT NULL DEFAULT 'CAD',
+    payment_instructions TEXT NOT NULL DEFAULT '',
+    payment_rail_hint TEXT NOT NULL DEFAULT 'email',
+    status TEXT NOT NULL DEFAULT 'unpaid',
+    amount_paid REAL NOT NULL DEFAULT 0.0,
+    amount_remaining REAL,
+    match_confidence TEXT NOT NULL DEFAULT '',
+    match_reason TEXT NOT NULL DEFAULT '',
+    proof_json TEXT NOT NULL DEFAULT '[]',
+    manual_override INTEGER NOT NULL DEFAULT 0,
+    manual_note TEXT NOT NULL DEFAULT '',
+    gmail_url TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT 'finance-bills',
+    conversation_id TEXT,
+    pdf_extracted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(account, thread_id_hex)
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoices_status_date ON invoices(status, invoice_date_iso DESC);
+CREATE INDEX IF NOT EXISTS idx_invoices_vendor_key ON invoices(vendor_key, invoice_date_iso DESC);
 """
 
 
@@ -851,6 +889,400 @@ class StateStore:
                 """,
                 (key, value, _now_iso()),
             )
+
+    # ── Open Invoices Ledger ─────────────────────────────────────────────────
+
+    def upsert_invoice(
+        self,
+        *,
+        account: str,
+        thread_id_hex: str,
+        vendor: str,
+        subject: str,
+        invoice_date_iso: str,
+        message_id: str = "",
+        item_id: int | None = None,
+        audit_id: int | None = None,
+        vendor_email: str = "",
+        vendor_key: str = "",
+        invoice_number: str = "",
+        due_date_iso: str = "",
+        amount_due: float | None = None,
+        currency: str = "CAD",
+        payment_instructions: str = "",
+        payment_rail_hint: str = "email",
+        status: str = "unpaid",
+        amount_paid: float = 0.0,
+        amount_remaining: float | None = None,
+        match_confidence: str = "",
+        match_reason: str = "",
+        proof: list[dict[str, Any]] | None = None,
+        gmail_url: str = "",
+        topic: str = "finance-bills",
+        conversation_id: str | None = None,
+        pdf_extracted: bool = False,
+    ) -> int:
+        """Insert or update an invoice ledger row while strictly preserving any manual user override."""
+        now = _now_iso()
+        proof_str = json.dumps(proof or [], ensure_ascii=False)
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id, manual_override, status, amount_paid, amount_remaining, pdf_extracted, amount_due, invoice_number, due_date_iso, payment_instructions FROM invoices WHERE account = ? AND thread_id_hex = ?",
+                (account, thread_id_hex),
+            ).fetchone()
+            if existing is not None:
+                eff_amount_due = amount_due if amount_due is not None else existing["amount_due"]
+                eff_inv_num = invoice_number or existing["invoice_number"]
+                eff_due = due_date_iso or existing["due_date_iso"]
+                eff_instr = payment_instructions or existing["payment_instructions"]
+                eff_pdf = 1 if (pdf_extracted or existing["pdf_extracted"]) else 0
+
+                if int(existing["manual_override"] or 0) == 1:
+                    # Preserve user's manual paid/dismissed override; only enrich metadata
+                    conn.execute(
+                        """
+                        UPDATE invoices
+                        SET item_id = COALESCE(?, item_id),
+                            audit_id = COALESCE(?, audit_id),
+                            vendor = ?,
+                            vendor_email = COALESCE(NULLIF(?, ''), vendor_email),
+                            vendor_key = COALESCE(NULLIF(?, ''), vendor_key),
+                            invoice_number = ?,
+                            due_date_iso = ?,
+                            amount_due = ?,
+                            payment_instructions = ?,
+                            gmail_url = COALESCE(NULLIF(?, ''), gmail_url),
+                            conversation_id = COALESCE(?, conversation_id),
+                            pdf_extracted = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            item_id,
+                            audit_id,
+                            vendor,
+                            vendor_email,
+                            vendor_key,
+                            eff_inv_num,
+                            eff_due,
+                            eff_amount_due,
+                            eff_instr,
+                            gmail_url,
+                            conversation_id,
+                            eff_pdf,
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                    return int(existing["id"])
+
+                conn.execute(
+                    """
+                    UPDATE invoices
+                    SET message_id = COALESCE(NULLIF(?, ''), message_id),
+                        item_id = COALESCE(?, item_id),
+                        audit_id = COALESCE(?, audit_id),
+                        vendor = ?,
+                        vendor_email = COALESCE(NULLIF(?, ''), vendor_email),
+                        vendor_key = COALESCE(NULLIF(?, ''), vendor_key),
+                        subject = ?,
+                        invoice_number = ?,
+                        invoice_date_iso = COALESCE(NULLIF(?, ''), invoice_date_iso),
+                        due_date_iso = ?,
+                        amount_due = ?,
+                        currency = ?,
+                        payment_instructions = ?,
+                        payment_rail_hint = ?,
+                        status = ?,
+                        amount_paid = ?,
+                        amount_remaining = ?,
+                        match_confidence = ?,
+                        match_reason = ?,
+                        proof_json = ?,
+                        gmail_url = COALESCE(NULLIF(?, ''), gmail_url),
+                        topic = ?,
+                        conversation_id = COALESCE(?, conversation_id),
+                        pdf_extracted = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        message_id,
+                        item_id,
+                        audit_id,
+                        vendor,
+                        vendor_email,
+                        vendor_key,
+                        subject,
+                        eff_inv_num,
+                        invoice_date_iso,
+                        eff_due,
+                        eff_amount_due,
+                        currency,
+                        eff_instr,
+                        payment_rail_hint,
+                        status,
+                        round(float(amount_paid), 2),
+                        round(float(amount_remaining), 2) if amount_remaining is not None else None,
+                        match_confidence,
+                        match_reason,
+                        proof_str,
+                        gmail_url,
+                        topic,
+                        conversation_id,
+                        eff_pdf,
+                        now,
+                        existing["id"],
+                    ),
+                )
+                return int(existing["id"])
+
+            cur = conn.execute(
+                """
+                INSERT INTO invoices (
+                    account, thread_id_hex, message_id, item_id, audit_id,
+                    vendor, vendor_email, vendor_key, subject, invoice_number,
+                    invoice_date_iso, due_date_iso, amount_due, currency,
+                    payment_instructions, payment_rail_hint, status,
+                    amount_paid, amount_remaining, match_confidence, match_reason,
+                    proof_json, gmail_url, topic, conversation_id, pdf_extracted,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    account,
+                    thread_id_hex,
+                    message_id,
+                    item_id,
+                    audit_id,
+                    vendor,
+                    vendor_email,
+                    vendor_key,
+                    subject,
+                    invoice_number,
+                    invoice_date_iso,
+                    due_date_iso,
+                    amount_due,
+                    currency,
+                    payment_instructions,
+                    payment_rail_hint,
+                    status,
+                    round(float(amount_paid), 2),
+                    round(float(amount_remaining), 2) if amount_remaining is not None else None,
+                    match_confidence,
+                    match_reason,
+                    proof_str,
+                    gmail_url,
+                    topic,
+                    conversation_id,
+                    1 if pdf_extracted else 0,
+                    now,
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def _hydrate_invoice(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["proof"] = json.loads(d.pop("proof_json", "[]") or "[]")
+        d["manual_override"] = bool(d.get("manual_override"))
+        d["pdf_extracted"] = bool(d.get("pdf_extracted"))
+        return d
+
+    def get_invoice(self, invoice_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+        return self._hydrate_invoice(row) if row is not None else None
+
+    def get_invoice_by_thread(self, account: str, thread_id_hex: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM invoices WHERE account = ? AND thread_id_hex = ?",
+                (account, thread_id_hex),
+            ).fetchone()
+        return self._hydrate_invoice(row) if row is not None else None
+
+    def list_invoices(
+        self,
+        *,
+        status: str = "open",
+        active_months: int | None = None,
+        vendor: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        st = (status or "open").strip().lower()
+        if st == "open":
+            where.append("status IN ('unpaid', 'partial')")
+        elif st == "actionable":
+            where.append("status IN ('unpaid', 'partial', 'offline_verify')")
+        elif st != "all":
+            where.append("status = ?")
+            params.append(st)
+
+        if active_months is not None and active_months > 0:
+            cutoff = (datetime.now(UTC) - timedelta(days=active_months * 30)).isoformat()
+            where.append("invoice_date_iso >= ?")
+            params.append(cutoff)
+
+        if vendor.strip():
+            like = f"%{vendor.strip().lower()}%"
+            where.append("(LOWER(vendor) LIKE ? OR LOWER(vendor_key) LIKE ? OR LOWER(subject) LIKE ?)")
+            params.extend([like, like, like])
+
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        sql = f"""
+            SELECT * FROM invoices
+            {clause}
+            ORDER BY
+                CASE status
+                    WHEN 'partial' THEN 0
+                    WHEN 'unpaid' THEN 1
+                    WHEN 'offline_verify' THEN 2
+                    WHEN 'paid' THEN 3
+                    ELSE 4
+                END ASC,
+                invoice_date_iso DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._hydrate_invoice(r) for r in rows]
+
+    def mark_invoice_manual(
+        self,
+        invoice_id: int,
+        *,
+        status: str = "paid",
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        """Persistently mark an invoice paid/dismissed/unpaid (survives future automated rescans)."""
+        now = _now_iso()
+        st = status.strip().lower()
+        manual_flag = 0 if st == "unpaid" else 1
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+            if row is None:
+                return None
+            amt_due = row["amount_due"]
+            amt_paid = float(amt_due) if (st == "paid" and amt_due is not None) else float(row["amount_paid"] or 0.0)
+            amt_rem = 0.0 if st == "paid" else (float(amt_due) if (st == "unpaid" and amt_due is not None) else row["amount_remaining"])
+            conn.execute(
+                """
+                UPDATE invoices
+                SET status = ?,
+                    amount_paid = ?,
+                    amount_remaining = ?,
+                    manual_override = ?,
+                    manual_note = ?,
+                    match_confidence = CASE WHEN ? = 'paid' THEN 'manual' ELSE match_confidence END,
+                    match_reason = CASE WHEN ? != '' THEN ? ELSE match_reason END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    st,
+                    round(amt_paid, 2),
+                    round(amt_rem, 2) if amt_rem is not None else None,
+                    manual_flag,
+                    note.strip(),
+                    st,
+                    note.strip(),
+                    f"Manually marked {st}: {note.strip()}" if note.strip() else f"Manually marked {st}",
+                    now,
+                    invoice_id,
+                ),
+            )
+            # Also resolve any linked proactive item & open deadlines
+            if st in {"paid", "dismissed"} and row["item_id"]:
+                conn.execute(
+                    "UPDATE deadlines SET status = 'resolved', updated_at = ? WHERE item_id = ? AND status = 'open'",
+                    (now, int(row["item_id"])),
+                )
+            if st == "paid" and row["audit_id"]:
+                conn.execute(
+                    "UPDATE history_audit_items SET status = 'paid_verified', updated_at = ? WHERE id = ?",
+                    (now, int(row["audit_id"])),
+                )
+            updated = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+        return self._hydrate_invoice(updated) if updated is not None else None
+
+    def mark_invoice_by_item_id(
+        self,
+        item_id: int,
+        *,
+        status: str = "paid",
+        note: str = "",
+        manual: bool = False,
+    ) -> bool:
+        """Sync invoice ledger status when a linked proactive action item is marked paid/done."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT id FROM invoices WHERE item_id = ?", (item_id,)).fetchone()
+        if row is None:
+            return False
+        if manual:
+            return self.mark_invoice_manual(int(row["id"]), status=status, note=note) is not None
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE invoices
+                SET status = ?,
+                    amount_remaining = CASE WHEN ? = 'paid' THEN 0.0 ELSE amount_remaining END,
+                    match_reason = CASE WHEN ? != '' THEN ? ELSE match_reason END,
+                    updated_at = ?
+                WHERE id = ? AND manual_override = 0
+                """,
+                (status, status, note.strip(), note.strip(), now, int(row["id"])),
+            )
+        return True
+
+    def get_vendor_open_balance(
+        self,
+        vendor_key: str,
+        *,
+        exclude_thread_id_hex: str = "",
+    ) -> dict[str, Any]:
+        """Return count and total open/partial balance for other invoices from the same vendor."""
+        if not vendor_key:
+            return {"count": 0, "total_remaining": 0.0, "invoices": []}
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, invoice_number, invoice_date_iso, status, amount_due, amount_paid, amount_remaining, gmail_url
+                FROM invoices
+                WHERE vendor_key = ?
+                  AND status IN ('unpaid', 'partial')
+                  AND thread_id_hex != ?
+                ORDER BY invoice_date_iso DESC
+                LIMIT 10
+                """,
+                (vendor_key, exclude_thread_id_hex),
+            ).fetchall()
+        total_rem = 0.0
+        inv_list: list[dict[str, Any]] = []
+        for r in rows:
+            rem = r["amount_remaining"] if r["amount_remaining"] is not None else r["amount_due"]
+            if rem is not None:
+                total_rem += float(rem)
+            inv_list.append(
+                {
+                    "id": int(r["id"]),
+                    "invoice_number": r["invoice_number"],
+                    "date": str(r["invoice_date_iso"] or "")[:10],
+                    "status": r["status"],
+                    "remaining": round(float(rem), 2) if rem is not None else None,
+                    "gmail_url": r["gmail_url"],
+                }
+            )
+        return {
+            "count": len(inv_list),
+            "total_remaining": round(total_rem, 2),
+            "invoices": inv_list,
+        }
 
 
 def _parse_snooze_from_notes(notes: str | None) -> str | None:

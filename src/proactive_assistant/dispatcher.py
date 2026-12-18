@@ -68,6 +68,14 @@ def build_proactive_prompt(
             "3. If the thread is already resolved or no reply was actually expected, call `update_item_status` with `status='dismissed'`.\n"
             "4. Otherwise call `update_item_status` with `status='drafted'` and the draft URL, and display the complete email (`To`, `Cc`, `Subject`, full body) plus clickable Gmail link."
         )
+    elif item.source == SourceKind.EMAIL and isinstance(item.context.get("invoice_fields"), dict):
+        source_workflow = (
+            "1. Call `get_email_thread` (including extracted PDF attachment text) and run a quick `search_mail` check for outgoing Interac e-Transfer (`from:payments.interac.ca`), QuickBooks/PayPal/vendor receipts (`\"Payment confirmation\" OR \"Payment Receipt\" OR \"Receipt for Your Payment\"`), or Sent remittance replies matching this vendor/invoice.\n"
+            "2. **Already paid**: If payment proof confirms the invoice is already settled in full with no separate open question, cite the transfer/receipt link and close immediately via `update_item_status(status='done', notes='already_paid: ...')` (auto-archiving this chat).\n"
+            "3. **Unpaid or Partial Invoice (`[INVOICE UNPAID]` / `[INVOICE PARTIAL]`)**: Present a crisp Executive Decision Card listing **Vendor**, **Invoice #**, **Exact Amount Due** (and paid vs. remaining if partial), **Due Date**, **Payment Instructions** (e-transfer email / direct deposit details from the PDF), and any prior open balance with this vendor (`vendor_open_balance`).\n"
+            "4. **No unnecessary reply draft**: Do NOT stage an acknowledgement reply draft unless the vendor asked a question, there is a billing discrepancy, or clarification is needed. Call `update_item_status(status='dispatched', notes='invoice_tracked: ...')` (or `status='drafted'` only if a reply draft was genuinely needed).\n"
+            "5. End with the 1-line steering footer: `Reply \"paid\" once settled (clears ledger & archives), \"snooze 3d\", \"draft reply\", or \"dismiss\".`"
+        )
     elif item.source == SourceKind.EMAIL:
         source_workflow = (
             "1. Call `get_email_thread` (and targeted `search_mail` / `search_drive_files` as needed) to read the full context.\n"

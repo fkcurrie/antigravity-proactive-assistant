@@ -347,12 +347,12 @@ def _fetch_headers_batch(
 def _fetch_body_previews_batch(
     conn: imaplib.IMAP4_SSL,
     uids: list[str],
-    chunk_size: int = 60,
+    chunk_size: int = 80,
 ) -> dict[str, str]:
-    """Fetch first 2,500 bytes of body text via partial IMAP fetch (avoids downloading MB attachments)."""
+    """Fetch first 1,400 bytes of MIME part 1 via partial IMAP fetch (fast, avoids MB attachments)."""
     previews: dict[str, str] = {}
-    for chunk in _chunked(uids, chunk_size):
-        typ, rows = conn.uid("FETCH", ",".join(chunk), "(UID BODY.PEEK[TEXT]<0.2500>)")
+    for idx, chunk in enumerate(_chunked(uids, chunk_size), start=1):
+        typ, rows = conn.uid("FETCH", ",".join(chunk), "(UID BODY.PEEK[1]<0.1400>)")
         if typ != "OK" or not rows:
             continue
         for row in rows:
@@ -365,6 +365,12 @@ def _fetch_body_previews_batch(
             if not mu:
                 continue
             previews[mu.group(1).decode("ascii")] = _clean_partial_body(payload)
+        log.info(
+            "Fetched body previews chunk %d/%d (%d total)",
+            idx,
+            (len(uids) + chunk_size - 1) // chunk_size,
+            len(previews),
+        )
     return previews
 
 
@@ -475,9 +481,11 @@ def collect_account_history_candidates(
             return [], {}, stats
 
         # 1. Sent messages -> build both `sent_thr_max` AND `last_sent_to_contact`
+        log.info("[%s] Scanning %dy history in %s...", account.email, years, all_mail)
         sent_uids = _imap_search_uids(conn, f"in:sent newer_than:{years}y -in:drafts -in:chats")
         stats["sent_messages"] = len(sent_uids)
         sent_thr_max = _fetch_uid_thrid_map(conn, sent_uids) if sent_uids else {}
+        log.info("[%s] Indexed %d sent messages (%d threads)", account.email, len(sent_uids), len(sent_thr_max))
 
         # Fetch TO/CC/DATE headers on sent messages to track latest email sent to each contact
         last_sent_to_contact: dict[str, str] = {}
@@ -506,6 +514,7 @@ def collect_account_history_candidates(
         recv_uids = sorted(set(recv_human) | set(recv_updates), key=int)
         stats["received_messages"] = len(recv_uids)
         recv_thr_max = _fetch_uid_thrid_map(conn, recv_uids) if recv_uids else {}
+        log.info("[%s] Indexed %d received messages (%d threads)", account.email, len(recv_uids), len(recv_thr_max))
 
         # 3. Split threads cleanly by which side holds the highest UID
         you_owe_pairs: list[tuple[str, int]] = []
@@ -530,6 +539,7 @@ def collect_account_history_candidates(
         # 4. Fetch headers for Stage 1 deterministic pruning
         header_fields = "FROM TO CC SUBJECT DATE MESSAGE-ID LIST-UNSUBSCRIBE AUTO-SUBMITTED PRECEDENCE"
         all_target_uids = [str(u) for _, u in you_owe_pairs] + [str(u) for _, u in waiting_pairs]
+        log.info("[%s] Fetching headers for %d candidate threads...", account.email, len(all_target_uids))
         headers_by_uid = _fetch_headers_batch(conn, all_target_uids, header_fields, chunk_size=250)
 
         pre_candidates: list[tuple[str, str, str, str, str, str, str, str]] = []
@@ -556,39 +566,43 @@ def collect_account_history_candidates(
                     (direction, thr_dec, uid_str, msg_id, subject, cp_name, cp_email, date_iso)
                 )
 
-        # If obligations mode has huge volume, prioritise obligation-matching subjects first
-        # while still sampling recent non-matching human threads up to `max_candidates`.
-        if focus == "obligations" and len(pre_candidates) > max_candidates:
-            strong = [c for c in pre_candidates if OBLIGATION_HINT_RE.search(c[4])]
-            other = [c for c in pre_candidates if not OBLIGATION_HINT_RE.search(c[4])]
-            pre_candidates = (strong + other)[:max_candidates]
+        # In obligations mode, prioritise obligation-matching subjects + recent 90d threads
+        if focus == "obligations":
+            cutoff_90d = datetime.now(UTC).timestamp() - 90 * 86400
+            strong: list[tuple[str, str, str, str, str, str, str, str]] = []
+            recent_other: list[tuple[str, str, str, str, str, str, str, str]] = []
+            for c in pre_candidates:
+                if OBLIGATION_HINT_RE.search(c[4]):
+                    strong.append(c)
+                elif c[7]:
+                    try:
+                        dt = datetime.fromisoformat(c[7].replace("Z", "+00:00"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=UTC)
+                        if dt.timestamp() >= cutoff_90d:
+                            recent_other.append(c)
+                    except ValueError:
+                        pass
+            pre_candidates = (strong + recent_other)[:max_candidates]
         else:
             pre_candidates = pre_candidates[:max_candidates]
 
-        # 5. Partial body preview fetch (2.5 KB/msg max — fast, never downloads huge PDFs)
+        log.info(
+            "[%s] Shortlisted %d threads after header screen; fetching compact body previews...",
+            account.email,
+            len(pre_candidates),
+        )
+        # 5. Partial body preview fetch (1.4 KB of part 1 max — fast, avoids huge attachments)
         preview_uids = [entry[2] for entry in pre_candidates]
-        previews = _fetch_body_previews_batch(conn, preview_uids, chunk_size=60) if preview_uids else {}
+        previews = _fetch_body_previews_batch(conn, preview_uids, chunk_size=80) if preview_uids else {}
 
+        # Verify waiting_on_them threads still have no later unlisted reply (only on shortlisted set)
         candidates: list[AuditCandidate] = []
+        waiting_checked = 0
         for direction, thr_dec, uid_str, msg_id, subject, cp_name, cp_email, date_iso in pre_candidates:
             body_preview = previews.get(uid_str, "")
-            # In strict obligations mode, drop threads older than 90 days that have ZERO obligation
-            # signal in either subject or preview so Gemini 4 focuses on plausible obligations.
-            if focus == "obligations":
-                is_recent = False
-                if date_iso:
-                    try:
-                        dt = datetime.fromisoformat(date_iso.replace("Z", "+00:00"))
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=UTC)
-                        is_recent = (datetime.now(UTC) - dt.astimezone(UTC)).days <= 90
-                    except ValueError:
-                        pass
-                if not is_recent and not OBLIGATION_HINT_RE.search(f"{subject}\n{body_preview}"):
-                    continue
-
-            # For `waiting_on_them`, double-check no unlisted reply arrived after our sent UID
             if direction == "waiting_on_them":
+                waiting_checked += 1
                 typ, tdata = conn.uid("SEARCH", "X-GM-THRID", thr_dec)
                 if typ == "OK" and tdata and tdata[0]:
                     t_uids = [int(u) for u in tdata[0].decode("ascii", errors="ignore").split() if u.isdigit()]
@@ -614,6 +628,13 @@ def collect_account_history_candidates(
                     body_preview=body_preview,
                 )
             )
+
+        log.info(
+            "[%s] Collected %d verified candidates (checked %d waiting threads)",
+            account.email,
+            len(candidates),
+            waiting_checked,
+        )
 
         stats["candidates_after_headers"] = len(candidates)
         return candidates, last_sent_to_contact, stats
@@ -769,9 +790,16 @@ def run_history_audit(
 
     active_eval = evaluator or GeminiHistoryAuditEvaluator(cfg)
     evaluated_now = 0
+    total_batches = (len(pending) + batch_size - 1) // batch_size if pending else 0
+    log.info(
+        "Evaluating %d unseen deduped candidates across %d Gemini 4 batch(es)...",
+        len(pending),
+        total_batches,
+    )
 
-    for idx in range(0, len(pending), batch_size):
+    for b_idx, idx in enumerate(range(0, len(pending), batch_size), start=1):
         batch = pending[idx : idx + batch_size]
+        log.info("Gemini 4 audit batch %d/%d (%d threads)...", b_idx, total_batches, len(batch))
         try:
             results = active_eval.evaluate_batch(batch, focus)
         except Exception as exc:

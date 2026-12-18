@@ -73,7 +73,7 @@ def test_prompt_uses_random_nonce_xml_fencing() -> None:
 
 
 def test_dispatch_prefers_conversation_service(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
+    calls: list[dict[str, Any]] = []
 
     class _FakeResp:
         def __enter__(self) -> _FakeResp:
@@ -86,9 +86,13 @@ def test_dispatch_prefers_conversation_service(monkeypatch: pytest.MonkeyPatch) 
             return json.dumps({"conversation": {"id": "conv-abc-999"}}).encode("utf-8")
 
     def _fake_urlopen(req: Any, timeout: int = 20) -> _FakeResp:
-        captured["url"] = req.full_url
-        captured["headers"] = dict(req.header_items())
-        captured["body"] = json.loads(req.data.decode("utf-8"))
+        calls.append(
+            {
+                "url": req.full_url,
+                "headers": dict(req.header_items()),
+                "body": json.loads(req.data.decode("utf-8")),
+            }
+        )
         return _FakeResp()
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:42424")
@@ -104,16 +108,20 @@ def test_dispatch_prefers_conversation_service(monkeypatch: pytest.MonkeyPatch) 
         title="[Drive] Spec Review",
         summary="Open comment",
         priority=Priority.HIGH,
+        topic="work-projects",
         recommended_action="Review",
     )
     res = dispatch_action_item(item, 12, AppConfig(), dry_run=False)
     assert res.dispatched is True
     assert res.method == "conversation_service"
     assert res.conversation_id == "conv-abc-999"
-    assert captured["url"].endswith("/product.v1.ConversationService/CreateConversation")
-    assert captured["body"]["projectId"] == "proj-123"
-    assert "drive" in captured["body"]["tags"]
-    assert "proactive" in captured["body"]["tags"]
+    assert calls[0]["url"].endswith("/product.v1.ConversationService/CreateConversation")
+    assert calls[0]["body"]["projectId"] == "proj-123"
+    assert "drive" in calls[0]["body"]["tags"]
+    assert "proactive" in calls[0]["body"]["tags"]
+    assert "topic:work-projects" in calls[0]["body"]["tags"]
+    assert calls[1]["url"].endswith("/product.v1.ConversationService/UpdateConversation")
+    assert calls[1]["body"]["annotations"]["conversationGroupId"] == "work-projects"
 
 
 def test_scan_cycle_dedupes_forwarded_mail_across_accounts_and_caps_rate(
@@ -176,7 +184,14 @@ def test_scan_cycle_dedupes_forwarded_mail_across_accounts_and_caps_rate(
 
     dispatched_calls: list[tuple[str, str]] = []
 
-    def _fake_dispatch(item: ActionItem, item_id: int, _cfg: AppConfig, *, dry_run: bool = False) -> DispatchResult:
+    def _fake_dispatch(
+        item: ActionItem,
+        item_id: int,
+        _cfg: AppConfig,
+        *,
+        existing_conversation_id: str | None = None,
+        dry_run: bool = False,
+    ) -> DispatchResult:
         dispatched_calls.append((item.account, item.title))
         return DispatchResult(
             dispatched=True,

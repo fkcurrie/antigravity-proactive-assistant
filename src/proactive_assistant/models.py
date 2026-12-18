@@ -118,6 +118,7 @@ class ActionItem(BaseModel):
     title: str
     summary: str
     priority: Priority = Priority.MEDIUM
+    topic: str = "general"
     recommended_action: str
     url: str = ""
     context: dict[str, Any] = Field(default_factory=dict)

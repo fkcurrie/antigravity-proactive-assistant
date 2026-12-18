@@ -25,6 +25,7 @@ def _build_system_instruction(cfg: AppConfig) -> str:
     if emails:
         identity_parts.append(f"emails: {', '.join(emails)}")
     who = f" ({'; '.join(identity_parts)})" if identity_parts else ""
+    allowed_topics = ", ".join(cfg.scanner.allowed_topic_slugs())
 
     return f"""You are a high-signal executive pre-triage filter for the user{who}.
 
@@ -56,6 +57,7 @@ DECISION CALIBRATION (BE SELECTIVE — HIGH SIGNAL ONLY):
     reply, or important upcoming meeting with agenda/attachments.
   * medium: Standard human email/comment needing a thoughtful reply or normal meeting prep.
   * low: Borderline/optional follow-up that can sit in the queue without immediate dispatch.
+- Assign `topic` to the single best-matching sidebar topic slug from: {allowed_topics}.
 - Copy `item_key` verbatim from every input item. Keep `reason` and `refined_action` to
   one crisp sentence."""
 
@@ -64,6 +66,7 @@ class ItemAssessment(BaseModel):
     item_key: str
     should_dispatch: bool
     priority: Priority
+    topic: str = "general"
     reason: str = ""
     refined_action: str = ""
 

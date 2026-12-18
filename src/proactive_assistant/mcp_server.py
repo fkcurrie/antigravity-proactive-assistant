@@ -71,6 +71,7 @@ def _to_json(data: Any) -> str:
 def list_pending_items(
     status: str = "all",
     source: str = "all",
+    topic: str = "all",
     limit: int = 25,
 ) -> str:
     """List proactive action items tracked in the standalone SQLite queue.
@@ -78,11 +79,12 @@ def list_pending_items(
     Args:
         status: Filter by status ("all", "new", "dispatched", "drafted", "done", "dismissed", "skipped").
         source: Filter by source ("all", "email", "drive", "calendar").
+        topic: Filter by topic group slug (e.g. "all", "work-projects", "finance-bills", "home-personal", "meetings-prep", "general").
         limit: Maximum number of rows to return (1-100).
     """
     _, store = _get_cfg_and_store()
     clamped = max(1, min(limit, 100))
-    items = store.list_items(status=status, source=source, limit=clamped)
+    items = store.list_items(status=status, source=source, topic=topic, limit=clamped)
     return _to_json({"count": len(items), "items": items})
 
 

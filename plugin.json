@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "proactive-assistant",
   "displayName": "Proactive Assistant",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local-first background sidecar and read/draft MCP toolkit that scans Gmail, Google Drive/Docs/Sheets, and Google Calendar, runs bounded deep research, and stages threaded reply drafts and meeting prep briefs in tagged Antigravity conversations — never auto-sending.",
   "logo": "assets/logo.svg",
   "author": {

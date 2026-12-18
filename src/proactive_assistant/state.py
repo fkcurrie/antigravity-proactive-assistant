@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS items (
     title TEXT NOT NULL,
     summary TEXT NOT NULL,
     priority TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT 'general',
     recommended_action TEXT NOT NULL,
     url TEXT NOT NULL DEFAULT '',
     context_json TEXT NOT NULL DEFAULT '{}',
@@ -82,6 +83,10 @@ class StateStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
+            if "topic" not in cols:
+                conn.execute("ALTER TABLE items ADD COLUMN topic TEXT NOT NULL DEFAULT 'general'")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_items_topic ON items(topic, updated_at DESC)")
 
     def upsert_if_changed(self, item: ActionItem) -> tuple[bool, int]:
         """Insert a new item or reactivate an existing one only if its fingerprint changed."""
@@ -106,6 +111,7 @@ class StateStore:
                         title = ?,
                         summary = ?,
                         priority = ?,
+                        topic = ?,
                         recommended_action = ?,
                         url = ?,
                         context_json = ?,
@@ -118,6 +124,7 @@ class StateStore:
                         item.title,
                         item.summary,
                         item.priority.value,
+                        item.topic,
                         item.recommended_action,
                         item.url,
                         json.dumps(item.context, ensure_ascii=False),
@@ -132,10 +139,10 @@ class StateStore:
                 """
                 INSERT INTO items (
                     source, account, external_id, fingerprint, title, summary,
-                    priority, recommended_action, url, context_json, status,
+                    priority, topic, recommended_action, url, context_json, status,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item.source.value,
@@ -145,6 +152,7 @@ class StateStore:
                     item.title,
                     item.summary,
                     item.priority.value,
+                    item.topic,
                     item.recommended_action,
                     item.url,
                     json.dumps(item.context, ensure_ascii=False),
@@ -224,6 +232,7 @@ class StateStore:
         *,
         status: str | None = None,
         source: str | None = None,
+        topic: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
@@ -234,6 +243,9 @@ class StateStore:
         if source and source != "all":
             clauses.append("source = ?")
             params.append(source)
+        if topic and topic != "all":
+            clauses.append("topic = ?")
+            params.append(topic)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
             SELECT * FROM items

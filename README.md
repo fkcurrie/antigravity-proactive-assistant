@@ -22,7 +22,10 @@ Official Google Workspace plugins (`gmail`, `gdrive`, `gdocs`, `gsheets`, `gcale
 - **Two-stage noise elimination**:
   1. **Deterministic Stage 1**: Skips self-replied threads, threads where you already started a draft (`[Gmail]/Drafts` collision guard), `List-Unsubscribe`/auto-submitted mail, OTPs, configurable subject/sender regexes, self-only Drive edits, and all-day/declined/solo Calendar blocks.
   2. **Zero-Tool Gemini 4 Stage 2** (optional): Structured-JSON batch triage (`gemini-4-argon` with `gemini-4-neon` fallback, wrapped in per-run random-nonce XML delimiters) filters out routine FYIs, acknowledgements, and cold outreach before spawning a full conversation.
-- **Bounded deep research**: Each dispatched conversation correlates related emails, Drive docs, and web search within a crisp ~8–12 tool-call budget and lands cleanly in its own Antigravity project with tags (`proactive`, `assistant`, source, priority).
+- **Topic-grouped & thread-continuous sidebar**:
+  - Conversations are automatically sorted into collapsible Antigravity sidebar topic groups (`conversationGroupId`: `work-projects`, `finance-bills`, `home-personal`, `meetings-prep`, `general` — fully customisable via `scanner.topics` in `config.yaml`).
+  - **One living conversation per email thread or Drive document**: when a follow-up reply or new comment arrives on a tracked thread, the scanner continues the existing unarchived conversation via `agentapi send-message` instead of creating duplicate chats.
+- **Bounded deep research**: Each dispatched conversation correlates related emails, Drive docs, and web search within a crisp ~8–12 tool-call budget and lands cleanly in its own Antigravity project with tags (`proactive`, `assistant`, source, `topic:<slug>`, priority).
 - **Defence-in-depth safety**:
   - **By construction**: The bundled `proactive-assistant_hub` MCP server exposes **11 read/draft/queue tools and zero send, delete, share, or calendar-write tools**.
   - **Least-privilege sidecar grants**: `sidecars/proactive-scanner/sidecar.json` grants access strictly to those 11 MCP tools — zero unattended shell execution.
@@ -120,6 +123,8 @@ User configuration lives at `~/.config/agy-proactive-assistant/config.yaml` (`06
 - `scanner.poll_interval_seconds` (default `900` = 15 min)
 - `scanner.max_dispatches_per_cycle` (default `3`) & `max_dispatches_per_day` (default `15`)
 - `scanner.quiet_hours_start` / `quiet_hours_end` (default `23`–`7` local time)
+- `scanner.continue_existing_thread` (default `true`) & `scanner.assign_topic_group` (default `true`)
+- `scanner.topics` (custom topic slugs with keyword, sender-domain, or source rules; also passed to the Gemini 4 pre-classifier)
 - `email.skip_if_draft_exists` (default `true`) & `email.deduplicate_across_accounts` (default `true`)
 - `email.ignore_subject_patterns` & `email.ignore_sender_patterns` (custom regex ignore lists)
 - `classifier.backend`: `"gemini_api"` (default), `"vertex"`, or `classifier.enabled: false`

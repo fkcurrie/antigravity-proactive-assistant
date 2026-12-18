@@ -26,6 +26,21 @@ scanner:
   dispatch_tags:
     - "proactive"
     - "assistant"
+  # Keep 1 living Antigravity conversation per email thread / Drive document
+  continue_existing_thread: true
+  # Automatically organise conversations into collapsible sidebar topic groups
+  assign_topic_group: true
+  default_topic: "general"
+  topics:
+    - slug: "meetings-prep"
+      sources: ["calendar"]
+    - slug: "home-personal"
+      keywords: ["insurance", "policy", "claim", "renovation", "contractor", "permit", "repair", "appointment", "school", "tuition", "travel", "flight", "hotel"]
+    - slug: "work-projects"
+      keywords: ["project", "proposal", "deliverable", "milestone", "roadmap", "pull request", "release", "design doc", "spec", "review"]
+      sender_domains: []
+    - slug: "finance-bills"
+      keywords: ["invoice", "payment", "billing", "overdue", "tax", "statement", "quote", "estimate", "contract", "mortgage"]
 
 classifier:
   # Fast zero-tool Gemini 4 pre-classifier to filter out FYI mail & noise before spawning conversations.

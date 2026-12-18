@@ -115,7 +115,14 @@ def test_two_stage_classifier_filters_fyi_and_caches_rejection(
     fake_cls = _FakeClassifier()
     dispatched: list[str] = []
 
-    def _fake_dispatch(item: ActionItem, item_id: int, _cfg: AppConfig, *, dry_run: bool = False) -> DispatchResult:
+    def _fake_dispatch(
+        item: ActionItem,
+        item_id: int,
+        _cfg: AppConfig,
+        *,
+        existing_conversation_id: str | None = None,
+        dry_run: bool = False,
+    ) -> DispatchResult:
         dispatched.append(item.title)
         return DispatchResult(dispatched=True, method="conversation_service", conversation_id=f"c-{item_id}")
 

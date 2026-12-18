@@ -35,6 +35,7 @@ from proactive_assistant.connectors.google_workspace import (
 )
 from proactive_assistant.dispatcher import dispatch_action_item
 from proactive_assistant.filters.classifier import GeminiActionClassifier
+from proactive_assistant.filters.topics import resolve_topic_slug
 from proactive_assistant.models import ActionItem, ItemStatus, Priority, SourceKind
 from proactive_assistant.scanner import run_scan_cycle
 from proactive_assistant.state import StateStore
@@ -256,13 +257,23 @@ def cmd_dispatch_one(args: argparse.Namespace) -> int:
         title=row["title"],
         summary=row["summary"],
         priority=Priority(row["priority"]),
+        topic=row.get("topic") or "general",
         recommended_action=row["recommended_action"],
         url=row.get("url") or "",
         context=row.get("context") or {},
     )
-    res = dispatch_action_item(item, args.item_id, cfg, dry_run=args.dry_run)
+    if item.topic == "general":
+        item = item.model_copy(update={"topic": resolve_topic_slug(item, cfg)})
+    existing_conv_id = None if args.new_thread else (row.get("conversation_id") or None)
+    res = dispatch_action_item(
+        item,
+        args.item_id,
+        cfg,
+        existing_conversation_id=existing_conv_id,
+        dry_run=args.dry_run,
+    )
     if res.dispatched and not args.dry_run:
-        store.mark_dispatched(args.item_id, res.conversation_id, notes=f"manual dispatch-one via {res.method}")
+        store.mark_dispatched(args.item_id, res.conversation_id, notes=f"manual dispatch-one via {res.method} [topic:{item.topic}]")
     print(json.dumps(res.model_dump(mode="json"), indent=2))
     return 0 if (res.dispatched or args.dry_run) else 1
 
@@ -340,7 +351,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 def cmd_queue(args: argparse.Namespace) -> int:
     cfg, _ = load_config(args.config)
     store = StateStore(cfg.resolved_db_path())
-    items = store.list_items(status=args.status, source=args.source, limit=args.limit)
+    items = store.list_items(status=args.status, source=args.source, topic=args.topic, limit=args.limit)
     if args.json:
         print(json.dumps(items, indent=2))
         return 0
@@ -348,8 +359,9 @@ def cmd_queue(args: argparse.Namespace) -> int:
         print("No proactive action items match the filter.")
         return 0
     for it in items:
+        topic = it.get("topic") or "general"
         print(
-            f"#{it['id']:>3} [{it['status']:<10}] [{it['priority']:<6}] [{it['source']:<8}] "
+            f"#{it['id']:>3} [{it['status']:<10}] [{it['priority']:<6}] [{topic:<15}] [{it['source']:<8}] "
             f"{it['title']} ({it['account']})"
         )
         if it.get("url"):
@@ -463,6 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp = sub.add_parser("dispatch-one", help="Dispatch a single tracked SQLite item by ID for controlled testing")
     p_disp.add_argument("item_id", type=int, help="Numeric item ID from `proactive-assistant queue`")
     p_disp.add_argument("--force", action="store_true", help="Re-dispatch even if already dispatched")
+    p_disp.add_argument("--new-thread", action="store_true", help="Force a brand-new conversation instead of continuing an existing one")
     p_disp.add_argument("--dry-run", action="store_true", help="Preview dispatch without calling Antigravity")
     p_disp.set_defaults(func=cmd_dispatch_one)
 
@@ -476,6 +489,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_queue = sub.add_parser("queue", help="Inspect tracked proactive action items")
     p_queue.add_argument("--status", default="all", choices=["all", "new", "dispatched", "drafted", "done", "dismissed", "skipped"])
     p_queue.add_argument("--source", default="all", choices=["all", "email", "drive", "calendar"])
+    p_queue.add_argument("--topic", default="all", help="Filter by topic group slug (e.g. work-projects, finance-bills, all)")
     p_queue.add_argument("--limit", type=int, default=30)
     p_queue.add_argument("--json", action="store_true")
     p_queue.set_defaults(func=cmd_queue)

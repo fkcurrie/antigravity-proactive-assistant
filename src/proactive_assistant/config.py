@@ -47,6 +47,70 @@ class UserIdentityConfig(BaseModel):
         return {e.strip().lower() for e in self.emails if e.strip()}
 
 
+class TopicRule(BaseModel):
+    slug: str
+    keywords: list[str] = Field(default_factory=list)
+    sender_domains: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+
+
+def default_topic_rules() -> list[TopicRule]:
+    return [
+        TopicRule(
+            slug="meetings-prep",
+            sources=["calendar"],
+        ),
+        TopicRule(
+            slug="home-personal",
+            keywords=[
+                "insurance",
+                "policy",
+                "claim",
+                "renovation",
+                "contractor",
+                "permit",
+                "repair",
+                "appointment",
+                "school",
+                "tuition",
+                "travel",
+                "flight",
+                "hotel",
+            ],
+        ),
+        TopicRule(
+            slug="work-projects",
+            keywords=[
+                "project",
+                "proposal",
+                "deliverable",
+                "milestone",
+                "roadmap",
+                "pull request",
+                "release",
+                "design doc",
+                "spec",
+                "review",
+            ],
+        ),
+        TopicRule(
+            slug="finance-bills",
+            keywords=[
+                "invoice",
+                "payment",
+                "billing",
+                "overdue",
+                "tax",
+                "statement",
+                "quote",
+                "estimate",
+                "contract",
+                "mortgage",
+            ],
+        ),
+    ]
+
+
 class ScannerConfig(BaseModel):
     poll_interval_seconds: int = Field(default=900, ge=60, le=86400)
     max_dispatches_per_cycle: int = Field(default=3, ge=0, le=20)
@@ -56,6 +120,16 @@ class ScannerConfig(BaseModel):
     project_id: str | None = None
     dispatch_model: str = "pro"
     dispatch_tags: list[str] = Field(default_factory=lambda: ["proactive", "assistant"])
+    continue_existing_thread: bool = True
+    assign_topic_group: bool = True
+    default_topic: str = "general"
+    topics: list[TopicRule] = Field(default_factory=default_topic_rules)
+
+    def allowed_topic_slugs(self) -> list[str]:
+        slugs = [t.slug for t in self.topics if t.slug]
+        if self.default_topic and self.default_topic not in slugs:
+            slugs.append(self.default_topic)
+        return slugs
 
 
 class ClassifierConfig(BaseModel):

@@ -30,6 +30,7 @@ from proactive_assistant.filters.heuristics import (
     evaluate_email_thread,
     is_within_quiet_hours,
 )
+from proactive_assistant.filters.topics import resolve_topic_slug
 from proactive_assistant.models import ActionItem, ItemStatus, Priority, ScanSummary, SourceKind
 from proactive_assistant.state import StateStore, priority_rank
 
@@ -180,12 +181,15 @@ def run_scan_cycle(
         key = item_classification_key(item)
         assessment = assessments.get(key)
         if assessment is not None:
+            topic_slug = resolve_topic_slug(item, cfg, classifier_topic=assessment.topic)
             updated = item.model_copy(
                 update={
                     "priority": assessment.priority,
+                    "topic": topic_slug,
                     "recommended_action": assessment.refined_action or item.recommended_action,
                     "context": {
                         **item.context,
+                        "topic": topic_slug,
                         "classifier_reason": assessment.reason,
                         "classifier_should_dispatch": assessment.should_dispatch,
                     },
@@ -196,7 +200,14 @@ def run_scan_cycle(
             )
             evaluated_items.append((updated, passes, assessment.reason or "classifier_rejected"))
         else:
-            evaluated_items.append((item, True, "heuristic_only"))
+            topic_slug = resolve_topic_slug(item, cfg)
+            updated = item.model_copy(
+                update={
+                    "topic": topic_slug,
+                    "context": {**item.context, "topic": topic_slug},
+                }
+            )
+            evaluated_items.append((updated, True, "heuristic_only"))
 
     evaluated_items.sort(
         key=lambda tup: (0 if tup[1] else 1, priority_rank(tup[0].priority), tup[0].source.value, tup[0].title)
@@ -220,6 +231,7 @@ def run_scan_cycle(
             dispatched_items.append(
                 {
                     "source": item.source.value,
+                    "topic": item.topic,
                     "priority": item.priority.value,
                     "title": item.title,
                     "summary": item.summary,
@@ -260,14 +272,23 @@ def run_scan_cycle(
             skipped_rate_limit += 1
             continue
 
-        res = dispatch_action_item(item, item_id, cfg, dry_run=False)
+        existing_row = store.get_item(item_id)
+        existing_conv_id = str(existing_row.get("conversation_id") or "") if existing_row else ""
+        res = dispatch_action_item(
+            item,
+            item_id,
+            cfg,
+            existing_conversation_id=existing_conv_id or None,
+            dry_run=False,
+        )
         if res.dispatched:
-            store.mark_dispatched(item_id, res.conversation_id, notes=f"dispatched via {res.method}")
+            store.mark_dispatched(item_id, res.conversation_id, notes=f"dispatched via {res.method} [topic:{item.topic}]")
             dispatched += 1
             dispatched_items.append(
                 {
                     "item_id": item_id,
                     "source": item.source.value,
+                    "topic": item.topic,
                     "priority": item.priority.value,
                     "title": item.title,
                     "conversation_id": res.conversation_id,

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "hub": {
+      "command": "/bin/bash",
+      "args": ["${PLUGIN_ROOT}/scripts/run_mcp.sh"],
+      "env": {
+        "PROACTIVE_PLUGIN_ROOT": "${PLUGIN_ROOT}",
+        "PROACTIVE_PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

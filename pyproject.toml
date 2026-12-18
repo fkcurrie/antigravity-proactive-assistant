@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-proactive-assistant"
+version = "1.0.0"
+description = "Local-first Antigravity plugin, background sidecar scanner, and read/draft MCP server for proactive Gmail, Google Drive/Docs, and Calendar action items."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [{ name = "Frank Currie" }]
+dependencies = [
+    "mcp>=1.9.0",
+    "pydantic>=2.10",
+    "pyyaml>=6.0",
+    "google-genai>=1.15.0",
+    "google-api-python-client>=2.150",
+    "google-auth>=2.35",
+    "google-auth-oauthlib>=1.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/fkcurrie/antigravity-proactive-assistant"
+Repository = "https://github.com/fkcurrie/antigravity-proactive-assistant"
+
+[project.scripts]
+proactive-assistant = "proactive_assistant.cli:main"
+proactive-assistant-mcp = "proactive_assistant.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Lint with ruff
+        run: ruff check src tests scripts
+      - name: Run pytest
+        run: pytest -v
+      - name: Verify plugin manifest & JSON configs are valid JSON
+        run: |
+          python -c '
+          import json, pathlib
+          for rel in ["plugin.json", "mcp_config.json", "hooks.json", "sidecars/proactive-scanner/sidecar.json"]:
+              json.loads(pathlib.Path(rel).read_text(encoding="utf-8"))
+          print("All plugin JSON manifests parsed cleanly.")
+          '

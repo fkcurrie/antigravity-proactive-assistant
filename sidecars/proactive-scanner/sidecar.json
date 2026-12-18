@@ -1,0 +1,23 @@
+{
+  "display_name": "Proactive Scanner",
+  "description": "Continuously polls configured Gmail IMAP accounts, Google Drive/Docs/Sheets, and Google Calendar in the background and opens tagged Antigravity conversations for genuinely actionable items.",
+  "command": "/bin/bash",
+  "args": ["run_scanner.sh"],
+  "restart_policy": "always",
+  "agent_permissions": {
+    "allows_user_interactions": false,
+    "access_grants": [
+      "mcp(proactive-assistant_hub/list_pending_items)",
+      "mcp(proactive-assistant_hub/get_item_details)",
+      "mcp(proactive-assistant_hub/update_item_status)",
+      "mcp(proactive-assistant_hub/get_scanner_status)",
+      "mcp(proactive-assistant_hub/search_mail)",
+      "mcp(proactive-assistant_hub/get_email_thread)",
+      "mcp(proactive-assistant_hub/stage_gmail_draft)",
+      "mcp(proactive-assistant_hub/search_drive_files)",
+      "mcp(proactive-assistant_hub/get_drive_file_content)",
+      "mcp(proactive-assistant_hub/list_drive_comments)",
+      "mcp(proactive-assistant_hub/list_upcoming_events)"
+    ]
+  }
+}

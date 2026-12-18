@@ -1,0 +1,99 @@
+# Configuration for Antigravity Proactive Assistant
+# Copy to ~/.config/agy-proactive-assistant/config.yaml (chmod 600)
+# Or run: scripts/run_cli.sh init && scripts/run_cli.sh add-account --email you@example.com
+
+state_db_path: "~/.local/share/agy-proactive-assistant/state.db"
+env_file: "~/.config/agy-proactive-assistant/.env"
+timezone: "America/New_York"
+
+user_identity:
+  name: "Your Name"
+  emails:
+    - "you@example.com"
+  mention_aliases:
+    - "Your Name"
+    - "you@example.com"
+
+scanner:
+  poll_interval_seconds: 900       # 15 minutes
+  max_dispatches_per_cycle: 3      # Safety cap per scan cycle
+  max_dispatches_per_day: 15       # Daily cap on proactive conversations
+  quiet_hours_start: 23            # Local hour (0-23); set null to disable
+  quiet_hours_end: 7
+  # Optional Antigravity project ID; leave null to use the sidecar's auto-created project
+  project_id: null
+  dispatch_model: "pro"
+  dispatch_tags:
+    - "proactive"
+    - "assistant"
+
+classifier:
+  # Fast zero-tool Gemini 4 pre-classifier to filter out FYI mail & noise before spawning conversations.
+  # Supports "gemini_api" (uses GEMINI_API_KEY) or "vertex" (uses Google Cloud ADC + vertex_project).
+  # Set enabled: false to run deterministic heuristic filters only (no extra API key needed).
+  enabled: true
+  backend: "gemini_api"
+  vertex_project: ""
+  vertex_location: "global"
+  model: "gemini-4-argon"
+  fallback_models:
+    - "gemini-4-neon"
+  batch_size: 12
+  timeout_seconds: 60
+  min_dispatch_priority: "medium"
+  fail_open_on_error: false
+
+email:
+  enabled: true
+  lookback_hours: 48
+  max_threads_per_account: 25
+  draft_account: "you@example.com"
+  deduplicate_across_accounts: true
+  # Never collide with or overwrite an existing draft on the same thread
+  skip_if_draft_exists: true
+  ignored_senders:
+    - "noreply@"
+    - "no-reply@"
+    - "donotreply@"
+    - "notifications@"
+    - "mailer-daemon@"
+    - "calendar-notification@google.com"
+  ignored_domains:
+    - "linkedin.com"
+    - "facebookmail.com"
+    - "marketing."
+  ignore_subject_patterns:
+    # Add regexes for your own automated alerts or recurring digests, e.g.:
+    # - "^\\[DAILY DIGEST\\]"
+  ignore_sender_patterns:
+    # Add regexes for muted automated senders, e.g.:
+    # - "^billing-alerts@vendor\\.example$"
+  accounts:
+    - name: "primary"
+      email: "you@example.com"
+      imap_host: "imap.gmail.com"
+      imap_port: 993
+      password_env: "PROACTIVE_IMAP_PASSWORD_PRIMARY"
+      query: "in:inbox newer_than:2d -category:promotions -category:social -category:forums"
+      enabled: true
+
+google_workspace:
+  # Optional: enable after running `proactive-assistant auth-google`
+  enabled: false
+  account_email: "you@example.com"
+  client_secret_path: "~/.config/agy-proactive-assistant/client_secret.json"
+  token_path: "~/.config/agy-proactive-assistant/google_token.json"
+  drive:
+    enabled: true
+    lookback_hours: 48
+    max_files: 25
+    scan_comments: true
+    scan_shared_with_me: true
+    ignored_folder_ids: []
+  calendar:
+    enabled: true
+    calendar_id: "primary"
+    lookahead_hours: 36
+    min_lead_minutes: 30
+    require_external_or_agenda: true
+    ignore_all_day: true

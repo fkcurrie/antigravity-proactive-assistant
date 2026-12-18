@@ -1,0 +1,295 @@
+"""Strictly read-only + draft-only stdio MCP server for the Antigravity Proactive Assistant plugin.
+
+By construction, this server exposes ZERO tools for sending email, sharing or deleting
+Google Drive files, posting live Drive comments, or mutating Google Calendar events.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:  # pragma: no cover - compatibility with mcp 1.x
+    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[assignment]
+
+from proactive_assistant.config import AppConfig, EmailAccountConfig, load_config
+from proactive_assistant.connectors.gmail_imap import (
+    get_thread_messages,
+    search_account_mail,
+    stage_reply_draft,
+)
+from proactive_assistant.connectors.google_workspace import (
+    get_drive_file_content as _get_drive_file_content,
+)
+from proactive_assistant.connectors.google_workspace import (
+    list_drive_comments as _list_drive_comments,
+)
+from proactive_assistant.connectors.google_workspace import (
+    scan_upcoming_calendar_events,
+)
+from proactive_assistant.connectors.google_workspace import (
+    search_drive_files as _search_drive_files,
+)
+from proactive_assistant.models import ItemStatus
+from proactive_assistant.state import StateStore
+
+mcp = MCPServer(
+    "proactive-assistant",
+    instructions=(
+        "Standalone read-and-draft MCP server for Gmail (multi-account IMAP), "
+        "Google Drive/Docs/Sheets (read-only), Google Calendar (read-only), and the "
+        "proactive action queue. Never sends emails or mutates Drive/Calendar."
+    ),
+)
+
+
+def _get_cfg_and_store() -> tuple[AppConfig, StateStore]:
+    cfg, _ = load_config()
+    return cfg, StateStore(cfg.resolved_db_path())
+
+
+def _resolve_email_account(cfg: AppConfig, selector: str | None) -> EmailAccountConfig:
+    if not cfg.email.accounts:
+        raise ValueError(
+            "No email accounts configured. Run `proactive-assistant add-account` or `/proactive-setup`."
+        )
+    target = (selector or cfg.default_draft_account()).strip().lower()
+    for acc in cfg.email.accounts:
+        if acc.email.lower() == target or acc.name.lower() == target:
+            return acc
+    available = ", ".join(f"{a.name} ({a.email})" for a in cfg.email.accounts)
+    raise ValueError(f"Unknown email account '{selector}'. Configured accounts: {available}")
+
+
+def _to_json(data: Any) -> str:
+    return json.dumps(data, indent=2, ensure_ascii=False, default=str)
+
+
+@mcp.tool()
+def list_pending_items(
+    status: str = "all",
+    source: str = "all",
+    limit: int = 25,
+) -> str:
+    """List proactive action items tracked in the standalone SQLite queue.
+
+    Args:
+        status: Filter by status ("all", "new", "dispatched", "drafted", "done", "dismissed", "skipped").
+        source: Filter by source ("all", "email", "drive", "calendar").
+        limit: Maximum number of rows to return (1-100).
+    """
+    _, store = _get_cfg_and_store()
+    clamped = max(1, min(limit, 100))
+    items = store.list_items(status=status, source=source, limit=clamped)
+    return _to_json({"count": len(items), "items": items})
+
+
+@mcp.tool()
+def get_item_details(item_id: int) -> str:
+    """Return full stored metadata and context for a single proactive action item."""
+    _, store = _get_cfg_and_store()
+    item = store.get_item(item_id)
+    if item is None:
+        return _to_json({"error": f"Item #{item_id} not found."})
+    return _to_json(item)
+
+
+@mcp.tool()
+def update_item_status(
+    item_id: int,
+    status: str,
+    draft_ref: str = "",
+    notes: str = "",
+) -> str:
+    """Update the lifecycle status of a proactive action item (e.g. 'drafted', 'done', 'dismissed').
+
+    Args:
+        item_id: Numeric ID of the item in SQLite.
+        status: One of 'new', 'dispatched', 'drafted', 'done', 'dismissed', 'skipped'.
+        draft_ref: Optional clickable Gmail draft URL or artifact path.
+        notes: Optional short summary of work completed.
+    """
+    _, store = _get_cfg_and_store()
+    try:
+        parsed_status = ItemStatus(status.strip().lower())
+    except ValueError:
+        valid = ", ".join(s.value for s in ItemStatus)
+        return _to_json({"error": f"Invalid status '{status}'. Valid values: {valid}"})
+
+    ok = store.update_status(
+        item_id,
+        parsed_status,
+        draft_ref=draft_ref.strip() or None,
+        notes=notes.strip() or None,
+    )
+    return _to_json({"updated": ok, "item_id": item_id, "status": parsed_status.value})
+
+
+@mcp.tool()
+def get_scanner_status(recent_runs_limit: int = 5) -> str:
+    """Inspect proactive scanner health, recent run telemetry, and 24-hour dispatch count."""
+    cfg, store = _get_cfg_and_store()
+    all_items = store.list_items(status="all", limit=500)
+    by_status: dict[str, int] = {}
+    for it in all_items:
+        st = str(it.get("status", "unknown"))
+        by_status[st] = by_status.get(st, 0) + 1
+    return _to_json(
+        {
+            "state_db_path": str(cfg.resolved_db_path()),
+            "configured_email_accounts": [a.email for a in cfg.email.accounts if a.enabled],
+            "google_workspace_enabled": cfg.google_workspace.enabled,
+            "dispatches_last_24h": store.count_dispatches_since(hours=24),
+            "max_dispatches_per_day": cfg.scanner.max_dispatches_per_day,
+            "items_by_status": by_status,
+            "recent_runs": store.recent_runs(limit=max(1, min(recent_runs_limit, 25))),
+        }
+    )
+
+
+@mcp.tool()
+def search_mail(
+    query: str,
+    account: str = "",
+    limit: int = 8,
+) -> str:
+    """Search Gmail read-only using Gmail search syntax (X-GM-RAW) without changing read/unread flags.
+
+    Args:
+        query: Gmail search query (e.g. 'from:alex@example.com newer_than:30d').
+        account: Account short name or email (defaults to the primary/draft account).
+        limit: Max messages to return (1-10; kept compact so results stay inline).
+    """
+    try:
+        cfg, _ = _get_cfg_and_store()
+        acc = _resolve_email_account(cfg, account)
+        results = search_account_mail(acc, cfg, query, limit=max(1, min(limit, 10)))
+        for r in results:
+            if isinstance(r.get("snippet"), str):
+                r["snippet"] = r["snippet"][:220]
+        return _to_json({"account": acc.email, "count": len(results), "messages": results})
+    except Exception as exc:
+        return _to_json({"error": f"{type(exc).__name__}: {exc}"})
+
+
+@mcp.tool()
+def get_email_thread(
+    thread_id_hex: str,
+    account: str = "",
+    max_messages: int = 6,
+) -> str:
+    """Fetch recent messages in a Gmail thread read-only (BODY.PEEK[]) for deep context & research.
+
+    Args:
+        thread_id_hex: Hexadecimal (or decimal) Gmail X-GM-THRID.
+        account: Account short name or email (defaults to the primary/draft account).
+        max_messages: Max recent messages in the thread to return (1-10).
+    """
+    try:
+        cfg, _ = _get_cfg_and_store()
+        acc = _resolve_email_account(cfg, account)
+        thread = get_thread_messages(acc, cfg, thread_id_hex, max_messages=max(1, min(max_messages, 10)))
+        for msg in thread.get("messages", []):
+            if isinstance(msg.get("body_text"), str) and len(msg["body_text"]) > 3500:
+                msg["body_text"] = msg["body_text"][:3500] + "\n...[truncated]..."
+            if isinstance(msg.get("snippet"), str):
+                msg["snippet"] = msg["snippet"][:220]
+        return _to_json(thread)
+    except Exception as exc:
+        return _to_json({"error": f"{type(exc).__name__}: {exc}"})
+
+
+@mcp.tool()
+def stage_gmail_draft(
+    to: str,
+    subject: str,
+    body: str,
+    cc: str = "",
+    in_reply_to: str = "",
+    references: str = "",
+    thread_id_hex: str = "",
+    account: str = "",
+) -> str:
+    """Stage a threaded reply draft inside Gmail's Drafts folder. NEVER sends email.
+
+    Args:
+        to: Recipient email address(es).
+        subject: Email subject line ('Re: ' is prepended if missing).
+        body: Plain-text email body calibrated to the recipient.
+        cc: Optional CC address(es).
+        in_reply_to: Parent Message-ID for Gmail thread continuity.
+        references: Space-separated ancestor Message-IDs for threading.
+        thread_id_hex: Hex Gmail thread ID so the returned clickable link points directly to the thread.
+        account: Account to stage the draft in (defaults to configured draft_account).
+    """
+    try:
+        cfg, _ = _get_cfg_and_store()
+        acc = _resolve_email_account(cfg, account or cfg.default_draft_account())
+        result = stage_reply_draft(
+            acc,
+            cfg,
+            to_addrs=to,
+            cc_addrs=cc,
+            subject=subject,
+            body_text=body,
+            in_reply_to=in_reply_to,
+            references=references,
+            thread_id_hex=thread_id_hex,
+        )
+        return _to_json(result)
+    except Exception as exc:
+        return _to_json({"error": f"{type(exc).__name__}: {exc}"})
+
+
+@mcp.tool()
+def search_drive_files(query: str, limit: int = 15) -> str:
+    """Search Google Drive read-only by filename or full-text content."""
+    try:
+        cfg, _ = _get_cfg_and_store()
+        files = _search_drive_files(cfg, query, limit=max(1, min(limit, 30)))
+        return _to_json({"count": len(files), "files": files})
+    except Exception as exc:
+        return _to_json({"error": f"{type(exc).__name__}: {exc}"})
+
+
+@mcp.tool()
+def get_drive_file_content(file_id: str, max_chars: int = 16000) -> str:
+    """Export and read text content of a Google Doc, Sheet (CSV), Slides deck, or text file (read-only)."""
+    try:
+        cfg, _ = _get_cfg_and_store()
+        data = _get_drive_file_content(cfg, file_id, max_chars=max(500, min(max_chars, 40000)))
+        return _to_json(data)
+    except Exception as exc:
+        return _to_json({"error": f"{type(exc).__name__}: {exc}"})
+
+
+@mcp.tool()
+def list_drive_comments(file_id: str, include_resolved: bool = False) -> str:
+    """List Google Drive comments and replies on a document (read-only)."""
+    try:
+        cfg, _ = _get_cfg_and_store()
+        comments = _list_drive_comments(cfg, file_id, include_resolved=include_resolved)
+        return _to_json({"file_id": file_id, "count": len(comments), "comments": comments})
+    except Exception as exc:
+        return _to_json({"error": f"{type(exc).__name__}: {exc}"})
+
+
+@mcp.tool()
+def list_upcoming_events(lookahead_hours: int = 48) -> str:
+    """List upcoming Google Calendar events within the lookahead window (read-only)."""
+    try:
+        cfg, _ = _get_cfg_and_store()
+        events = scan_upcoming_calendar_events(cfg, lookahead_hours=max(1, min(lookahead_hours, 168)))
+        return _to_json({"count": len(events), "events": [e.model_dump() for e in events]})
+    except Exception as exc:
+        return _to_json({"error": f"{type(exc).__name__}: {exc}"})
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

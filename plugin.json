@@ -1,0 +1,22 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "proactive-assistant",
+  "displayName": "Proactive Assistant",
+  "version": "1.0.0",
+  "description": "Local-first background sidecar and read/draft MCP toolkit that scans Gmail, Google Drive/Docs/Sheets, and Google Calendar, runs bounded deep research, and stages threaded reply drafts and meeting prep briefs in tagged Antigravity conversations — never auto-sending.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Frank Currie",
+    "url": "https://github.com/fkcurrie"
+  },
+  "homepage": "https://github.com/fkcurrie/antigravity-proactive-assistant",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fkcurrie/antigravity-proactive-assistant"
+  },
+  "suggestedPrompts": [
+    "Run /proactive-setup to configure my email, Drive, and Calendar connections",
+    "Show my pending proactive action items from email, Drive, and Calendar",
+    "Prepare a briefing for my upcoming Google Calendar meetings over the next 36 hours"
+  ]
+}

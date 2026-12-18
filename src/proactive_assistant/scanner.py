@@ -25,6 +25,7 @@ from proactive_assistant.dispatcher import (
     archive_conversation_if_available,
     dispatch_action_item,
     dispatch_deadline_nudge,
+    dispatch_snooze_resurface,
 )
 from proactive_assistant.filters.classifier import (
     ActionClassifier,
@@ -228,6 +229,32 @@ def process_due_deadlines(
     return nudged, errors
 
 
+def process_due_snoozes(
+    cfg: AppConfig,
+    store: StateStore,
+    *,
+    dry_run: bool = False,
+    quiet: bool = False,
+) -> tuple[int, list[str]]:
+    """Resurface snoozed items whose snoozed_until timestamp has arrived."""
+    if quiet:
+        return 0, []
+    due = store.list_due_snoozes(limit=25)
+    resurfaced = 0
+    errors: list[str] = []
+    for row in due:
+        res = dispatch_snooze_resurface(row, cfg, dry_run=dry_run)
+        if dry_run:
+            resurfaced += 1
+            continue
+        if res.dispatched:
+            store.clear_snooze_and_redispatch(int(row["id"]), res.conversation_id)
+            resurfaced += 1
+        elif res.error:
+            errors.append(f"snooze[#{row['id']}]: {res.error}")
+    return resurfaced, errors
+
+
 def run_scan_cycle(
     cfg: AppConfig,
     store: StateStore,
@@ -402,8 +429,10 @@ def run_scan_cycle(
             if norm_deadline:
                 updated_ctx["deadline_iso"] = norm_deadline
                 updated_ctx["deadline_summary"] = assessment.deadline_summary
+            clean_title = (assessment.display_title or "").strip()[:90] or item.title
             updated = item.model_copy(
                 update={
+                    "title": clean_title,
                     "priority": assessment.priority,
                     "topic": topic_slug,
                     "recommended_action": assessment.refined_action or item.recommended_action,
@@ -539,11 +568,16 @@ def run_scan_cycle(
             errors.append(f"dispatch[#{item_id} {item.title}]: {res.error}")
 
     deadline_nudges = 0
+    snoozed_resurfaced = 0
     if dispatch and not seed:
         deadline_nudges, dl_errors = process_due_deadlines(
             cfg, store, dry_run=dry_run, quiet=quiet
         )
         errors.extend(dl_errors)
+        snoozed_resurfaced, sn_errors = process_due_snoozes(
+            cfg, store, dry_run=dry_run, quiet=quiet
+        )
+        errors.extend(sn_errors)
 
     summary = ScanSummary(
         started_at=started_at,
@@ -557,6 +591,7 @@ def run_scan_cycle(
         skipped_rate_limit=skipped_rate_limit,
         auto_resolved=auto_resolved,
         deadline_nudges=deadline_nudges,
+        snoozed_resurfaced=snoozed_resurfaced,
         errors=errors,
         dispatched_items=dispatched_items,
     )

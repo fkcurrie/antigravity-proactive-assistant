@@ -7,6 +7,7 @@ Google Drive files, posting live Drive comments, or mutating Google Calendar eve
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 try:
@@ -32,7 +33,9 @@ from proactive_assistant.connectors.google_workspace import (
 from proactive_assistant.connectors.google_workspace import (
     search_drive_files as _search_drive_files,
 )
+from proactive_assistant.dispatcher import archive_conversation_if_available
 from proactive_assistant.models import ItemStatus
+from proactive_assistant.persona import load_contacts_directory
 from proactive_assistant.state import StateStore
 
 mcp = MCPServer(
@@ -77,7 +80,7 @@ def list_pending_items(
     """List proactive action items tracked in the standalone SQLite queue.
 
     Args:
-        status: Filter by status ("all", "new", "dispatched", "drafted", "done", "dismissed", "skipped").
+        status: Filter by status ("all", "new", "dispatched", "drafted", "snoozed", "done", "dismissed", "skipped").
         source: Filter by source ("all", "email", "drive", "calendar", "local_file").
         topic: Filter by topic group slug (e.g. "all", "work-projects", "finance-bills", "home-personal", "meetings-prep", "general").
         limit: Maximum number of rows to return (1-100).
@@ -109,9 +112,9 @@ def update_item_status(
 
     Args:
         item_id: Numeric ID of the item in SQLite.
-        status: One of 'new', 'dispatched', 'drafted', 'done', 'dismissed', 'skipped'.
+        status: One of 'new', 'dispatched', 'drafted', 'snoozed', 'done', 'dismissed', 'skipped'.
         draft_ref: Optional clickable Gmail draft URL or artifact path.
-        notes: Optional short summary of work completed.
+        notes: Optional short summary (for snooze, include e.g. 'snooze:3d' or 'snooze_until=2026-12-21T14:00:00Z').
     """
     cfg, store = _get_cfg_and_store()
     try:
@@ -120,6 +123,7 @@ def update_item_status(
         valid = ", ".join(s.value for s in ItemStatus)
         return _to_json({"error": f"Invalid status '{status}'. Valid values: {valid}"})
 
+    existing = store.get_item(item_id)
     ok = store.update_status(
         item_id,
         parsed_status,
@@ -128,12 +132,35 @@ def update_item_status(
         record_feedback=cfg.feedback.enabled,
         auto_mute_threshold=cfg.feedback.auto_mute_threshold,
     )
-    return _to_json({"updated": ok, "item_id": item_id, "status": parsed_status.value})
+    archived_conv = False
+    if (
+        ok
+        and parsed_status in {ItemStatus.DONE, ItemStatus.DISMISSED, ItemStatus.SNOOZED}
+        and cfg.scanner.auto_archive_resolved_background_runs
+    ):
+        conv_id = str(
+            (existing.get("conversation_id") if existing else "")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or ""
+        )
+        if conv_id:
+            archived_conv = archive_conversation_if_available(conv_id)
+
+    updated_row = store.get_item(item_id)
+    return _to_json(
+        {
+            "updated": ok,
+            "item_id": item_id,
+            "status": parsed_status.value,
+            "snoozed_until": updated_row.get("snoozed_until") if updated_row else None,
+            "archived_conversation": archived_conv,
+        }
+    )
 
 
 @mcp.tool()
 def get_scanner_status(recent_runs_limit: int = 5) -> str:
-    """Inspect proactive scanner health, upcoming deadlines, feedback mutes, and 24-hour dispatch count."""
+    """Inspect proactive scanner health, upcoming deadlines, snoozes, persona/contacts status, and feedback mutes."""
     cfg, store = _get_cfg_and_store()
     all_items = store.list_items(status="all", limit=500)
     by_status: dict[str, int] = {}
@@ -141,15 +168,28 @@ def get_scanner_status(recent_runs_limit: int = 5) -> str:
         st = str(it.get("status", "unknown"))
         by_status[st] = by_status.get(st, 0) + 1
     muted = sorted(store.list_muted_senders())
+    contacts_dir = load_contacts_directory(cfg)
+    snoozed = [
+        {
+            "id": it["id"],
+            "title": it["title"],
+            "topic": it.get("topic"),
+            "snoozed_until": it.get("snoozed_until"),
+        }
+        for it in store.list_items(status="snoozed", limit=15)
+    ]
     return _to_json(
         {
             "state_db_path": str(cfg.resolved_db_path()),
             "configured_email_accounts": [a.email for a in cfg.email.accounts if a.enabled],
             "google_workspace_enabled": cfg.google_workspace.enabled,
+            "persona_configured": cfg.resolved_persona_path().exists(),
+            "contacts_count": len(contacts_dir.contacts),
             "dispatches_last_24h": store.count_dispatches_since(hours=24),
             "max_dispatches_per_day": cfg.scanner.max_dispatches_per_day,
             "items_by_status": by_status,
             "open_deadlines": store.list_deadlines(status="open", limit=15),
+            "snoozed_items": snoozed,
             "muted_senders_count": len(muted),
             "muted_senders": muted[:25],
             "recent_runs": store.recent_runs(limit=max(1, min(recent_runs_limit, 25))),

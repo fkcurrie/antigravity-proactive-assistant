@@ -147,7 +147,10 @@ class StateStore:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
             if "topic" not in cols:
                 conn.execute("ALTER TABLE items ADD COLUMN topic TEXT NOT NULL DEFAULT 'general'")
+            if "snoozed_until" not in cols:
+                conn.execute("ALTER TABLE items ADD COLUMN snoozed_until TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_items_topic ON items(topic, updated_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_items_snoozed ON items(status, snoozed_until)")
 
     def upsert_if_changed(self, item: ActionItem) -> tuple[bool, int]:
         """Insert a new item or reactivate an existing one only if its fingerprint changed.
@@ -268,11 +271,18 @@ class StateStore:
         *,
         draft_ref: str | None = None,
         notes: str | None = None,
+        snoozed_until: str | None = None,
         record_feedback: bool = True,
         auto_mute_threshold: int = 3,
     ) -> bool:
         now = _now_iso()
         existing = self.get_item(item_id)
+        resolved_snooze = snoozed_until
+        if status == ItemStatus.SNOOZED and not resolved_snooze:
+            resolved_snooze = _parse_snooze_from_notes(notes)
+        elif status != ItemStatus.SNOOZED:
+            resolved_snooze = None
+
         with self._connect() as conn:
             cur = conn.execute(
                 """
@@ -280,10 +290,11 @@ class StateStore:
                 SET status = ?,
                     draft_ref = COALESCE(?, draft_ref),
                     notes = COALESCE(?, notes),
+                    snoozed_until = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (status.value, draft_ref, notes, now, item_id),
+                (status.value, draft_ref, notes, resolved_snooze, now, item_id),
             )
             updated = cur.rowcount > 0
 
@@ -333,6 +344,41 @@ class StateStore:
             d["context"] = json.loads(d.pop("context_json", "{}"))
             results.append(d)
         return results
+
+    def list_due_snoozes(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return snoozed items whose snoozed_until timestamp has arrived."""
+        now = _now_iso()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM items
+                WHERE status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ?
+                ORDER BY snoozed_until ASC
+                LIMIT ?
+                """,
+                (now, limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["context"] = json.loads(d.pop("context_json", "{}"))
+            out.append(d)
+        return out
+
+    def clear_snooze_and_redispatch(self, item_id: int, conversation_id: str | None = None) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE items
+                SET status = 'dispatched',
+                    snoozed_until = NULL,
+                    conversation_id = COALESCE(?, conversation_id),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (conversation_id, now, item_id),
+            )
 
     # ── Commitments & Deadlines ─────────────────────────────────────────────
 
@@ -805,6 +851,34 @@ class StateStore:
                 """,
                 (key, value, _now_iso()),
             )
+
+
+def _parse_snooze_from_notes(notes: str | None) -> str | None:
+    """Extract ISO snooze target from notes (e.g. 'snooze_until=2026-12-21T09:00:00Z' or 'snooze:3d')."""
+    if not notes:
+        return (datetime.now(UTC) + timedelta(days=3)).isoformat()
+    import re
+
+    m_iso = re.search(r"snooze_until\s*=\s*([^\s,;]+)", notes, re.IGNORECASE)
+    if m_iso:
+        raw = m_iso.group(1).strip()
+        try:
+            if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+                dt = datetime.fromisoformat(f"{raw}T14:00:00+00:00")
+            else:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+            return dt.astimezone(UTC).isoformat()
+        except ValueError:
+            pass
+    m_rel = re.search(r"(?:snooze[:\s]+)?(\d+)\s*([dhw])\b", notes, re.IGNORECASE)
+    if m_rel:
+        qty = int(m_rel.group(1))
+        unit = m_rel.group(2).lower()
+        delta = timedelta(hours=qty) if unit == "h" else timedelta(days=qty * (7 if unit == "w" else 1))
+        return (datetime.now(UTC) + delta).isoformat()
+    return (datetime.now(UTC) + timedelta(days=3)).isoformat()
 
 
 def priority_rank(priority: Priority) -> int:

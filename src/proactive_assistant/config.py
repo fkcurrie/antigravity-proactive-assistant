@@ -35,6 +35,8 @@ def expand_user_path(raw: str | Path) -> Path:
 DEFAULT_CONFIG_DIR = canonical_user_home() / ".config" / "agy-proactive-assistant"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "config.yaml"
 DEFAULT_ENV_PATH = DEFAULT_CONFIG_DIR / ".env"
+DEFAULT_PERSONA_PATH = DEFAULT_CONFIG_DIR / "persona.md"
+DEFAULT_CONTACTS_PATH = DEFAULT_CONFIG_DIR / "contacts.yaml"
 DEFAULT_DB_PATH = canonical_user_home() / ".local" / "share" / "agy-proactive-assistant" / "state.db"
 
 
@@ -124,6 +126,7 @@ class ScannerConfig(BaseModel):
     assign_topic_group: bool = True
     auto_resolve_external_replies: bool = True
     auto_archive_resolved_conversations: bool = True
+    auto_archive_resolved_background_runs: bool = True
     default_topic: str = "general"
     topics: list[TopicRule] = Field(default_factory=default_topic_rules)
 
@@ -261,6 +264,8 @@ class GoogleWorkspaceConfig(BaseModel):
 class AppConfig(BaseModel):
     state_db_path: str = str(DEFAULT_DB_PATH)
     env_file: str = str(DEFAULT_ENV_PATH)
+    persona_path: str = str(DEFAULT_PERSONA_PATH)
+    contacts_path: str = str(DEFAULT_CONTACTS_PATH)
     timezone: str = "UTC"
     user_identity: UserIdentityConfig = Field(default_factory=UserIdentityConfig)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
@@ -285,6 +290,12 @@ class AppConfig(BaseModel):
 
     def resolved_token_path(self) -> Path:
         return expand_user_path(self.google_workspace.token_path)
+
+    def resolved_persona_path(self) -> Path:
+        return expand_user_path(self.persona_path)
+
+    def resolved_contacts_path(self) -> Path:
+        return expand_user_path(self.contacts_path)
 
     def default_draft_account(self) -> str:
         if self.email.draft_account:

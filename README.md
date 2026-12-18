@@ -23,6 +23,11 @@ Official Google Workspace plugins (`gmail`, `gdrive`, `gdocs`, `gsheets`, `gcale
 - **Two-stage noise elimination**:
   1. **Deterministic Stage 1**: Skips self-replied threads, threads where you already started a draft (`[Gmail]/Drafts` collision guard), `List-Unsubscribe`/auto-submitted mail, OTPs, configurable subject/sender regexes, self-only Drive edits, and all-day/declined/solo Calendar blocks.
   2. **Zero-Tool Gemini 4 Stage 2** (optional): Structured-JSON batch triage (`gemini-4-argon` with `gemini-4-neon` fallback, wrapped in per-run random-nonce XML delimiters) filters out routine FYIs, acknowledgements, and cold outreach before spawning a full conversation.
+- **Chief-of-Staff soul, authentic voice & low-friction UX**:
+  - **Sent-mail voice calibration (`/proactive-voice`)**: Samples ~36 diverse recent `[Gmail]/Sent` emails (strictly read-only) into editable `~/.config/agy-proactive-assistant/persona.md` and `~/.config/agy-proactive-assistant/contacts.yaml` (preferred names, tone tiers, default CCs, standing rules) so staged drafts sound genuinely like you.
+  - **Clean sidebar titles & Executive Decision Cards**: Stage 2 generates crisp 4–7 word sidebar titles (replacing raw `Re:` subjects) and formats every chat as a scannable Decision Card with 1-word steering cues (`send`, `shorter`/`warmer`/`firmer`, `snooze 3d`, `dismiss`).
+  - **Quiet restraint & real snooze**: Background runs that discover an item is already resolved automatically archive themselves so every unarchived chat genuinely needs your eyes; `snooze` archives now and resurfaces the same thread when the timer expires.
+  - **Interactive slash commands**: `/proactive-inbox` (10-second triage board), `/proactive-voice` (voice & contacts calibrator), `/proactive-audit` (multi-year obligations audit in chat), and `/proactive-setup` (guided setup).
 - **Intelligent self-maintenance & deep email workflows**:
   - **Email PDF attachment OCR**: Automatically extracts text (with `tesseract` OCR fallback) from incoming PDF attachments (invoices, quotes, contracts, permits) for both Stage 2 pre-classification and `get_email_thread`.
   - **External-reply auto-resolution**: Detects when you reply to a tracked thread from your phone or Gmail web, marks the SQLite item and linked deadlines `done`, records positive sender feedback, and auto-archives the Antigravity sidebar chat (never deleting Gmail drafts).
@@ -135,7 +140,8 @@ User configuration lives at `~/.config/agy-proactive-assistant/config.yaml` (`06
 - `scanner.poll_interval_seconds` (default `900` = 15 min)
 - `scanner.max_dispatches_per_cycle` (default `3`) & `max_dispatches_per_day` (default `15`)
 - `scanner.quiet_hours_start` / `quiet_hours_end` (default `23`–`7` local time)
-- `scanner.continue_existing_thread` (default `true`), `scanner.assign_topic_group` (default `true`), `scanner.auto_resolve_external_replies` (default `true`), & `scanner.auto_archive_resolved_conversations` (default `true`)
+- `persona_path` (`~/.config/agy-proactive-assistant/persona.md`) & `contacts_path` (`~/.config/agy-proactive-assistant/contacts.yaml`) — editable voice & relationship profiles generated via `calibrate-voice` / `/proactive-voice`
+- `scanner.continue_existing_thread` (default `true`), `scanner.assign_topic_group` (default `true`), `scanner.auto_resolve_external_replies` (default `true`), `scanner.auto_archive_resolved_conversations` (default `true`), & `scanner.auto_archive_resolved_background_runs` (default `true`)
 - `scanner.topics` (custom topic slugs with keyword, sender-domain, or source rules; also passed to the Gemini 4 pre-classifier)
 - `email.extract_pdf_attachments` (default `true`, `max_pdf_attachment_bytes: 10000000`, `max_pdfs_per_message: 2`)
 - `deadlines.enabled` (default `true`, `nudge_hours: [48, 24]`) & `feedback.enabled` (default `true`, `auto_mute_threshold: 3`)

@@ -68,6 +68,8 @@ DECISION CALIBRATION (BE SELECTIVE — HIGH SIGNAL ONLY):
 - Assign `topic` to the single best-matching sidebar topic slug from: {allowed_topics}.
 - Copy `item_key` verbatim from every input item. Keep `reason` and `refined_action` to
   one crisp sentence.
+- Sidebar `display_title`: Write a clean, scannable 4–7 word human title in `<Who/Project> — <Action/Topic>`
+  format (e.g. "Acme — Q1 Proposal Review", "Billing — Invoice #402 Due"). Never include raw `[Email]`, `Re:`, or `Fwd:` noise.
 - Deadlines: If the email, attached PDF, Drive doc, or meeting notes mentions a concrete
   upcoming hard deadline (expiring quote, invoice due date, filing deadline, promised
   deliverable), set `deadline_iso` to `YYYY-MM-DD` (or ISO-8601) and `deadline_summary` to
@@ -83,6 +85,7 @@ class ItemAssessment(BaseModel):
     should_dispatch: bool
     priority: Priority
     topic: str = "general"
+    display_title: str = ""
     reason: str = ""
     refined_action: str = ""
     deadline_iso: str | None = None

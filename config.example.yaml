@@ -4,6 +4,8 @@
 
 state_db_path: "~/.local/share/agy-proactive-assistant/state.db"
 env_file: "~/.config/agy-proactive-assistant/.env"
+persona_path: "~/.config/agy-proactive-assistant/persona.md"
+contacts_path: "~/.config/agy-proactive-assistant/contacts.yaml"
 timezone: "America/New_York"
 
 user_identity:

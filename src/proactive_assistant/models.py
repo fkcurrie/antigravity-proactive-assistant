@@ -26,6 +26,7 @@ class ItemStatus(StrEnum):
     NEW = "new"
     DISPATCHED = "dispatched"
     DRAFTED = "drafted"
+    SNOOZED = "snoozed"
     DONE = "done"
     DISMISSED = "dismissed"
     SKIPPED = "skipped"
@@ -165,5 +166,6 @@ class ScanSummary(BaseModel):
     skipped_rate_limit: int = 0
     auto_resolved: int = 0
     deadline_nudges: int = 0
+    snoozed_resurfaced: int = 0
     errors: list[str] = Field(default_factory=list)
     dispatched_items: list[dict[str, Any]] = Field(default_factory=list)

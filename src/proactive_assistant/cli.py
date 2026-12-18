@@ -38,6 +38,7 @@ from proactive_assistant.filters.classifier import GeminiActionClassifier
 from proactive_assistant.filters.topics import resolve_topic_slug
 from proactive_assistant.history_audit import run_history_audit
 from proactive_assistant.models import ActionItem, ItemStatus, Priority, SourceKind
+from proactive_assistant.persona import calibrate_voice_and_contacts
 from proactive_assistant.scanner import run_scan_cycle
 from proactive_assistant.state import StateStore
 
@@ -323,12 +324,13 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                     dispatch=not args.no_dispatch,
                 )
                 log.info(
-                    "Scan complete: scanned=%s new=%d dispatched=%d auto_resolved=%d deadline_nudges=%d deduped=%d filtered=%d rate_limited=%d errors=%d",
+                    "Scan complete: scanned=%s new=%d dispatched=%d auto_resolved=%d deadline_nudges=%d snoozed=%d deduped=%d filtered=%d rate_limited=%d errors=%d",
                     summary.scanned_counts,
                     summary.new_actionable,
                     summary.dispatched,
                     summary.auto_resolved,
                     summary.deadline_nudges,
+                    summary.snoozed_resurfaced,
                     summary.skipped_dedupe,
                     summary.skipped_filtered,
                     summary.skipped_rate_limit,
@@ -498,6 +500,19 @@ def cmd_feedback(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_calibrate_voice(args: argparse.Namespace) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg, _ = load_config(args.config)
+    result = calibrate_voice_and_contacts(
+        cfg,
+        max_samples=args.samples,
+        lookback_days=args.lookback_days,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("ok") else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg, cfg_path = load_config(args.config)
     report: dict[str, Any] = {
@@ -614,7 +629,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon.set_defaults(func=cmd_daemon)
 
     p_queue = sub.add_parser("queue", help="Inspect tracked proactive action items")
-    p_queue.add_argument("--status", default="all", choices=["all", "new", "dispatched", "drafted", "done", "dismissed", "skipped"])
+    p_queue.add_argument("--status", default="all", choices=["all", "new", "dispatched", "drafted", "snoozed", "done", "dismissed", "skipped"])
     p_queue.add_argument("--source", default="all", choices=["all", "email", "drive", "calendar", "local_file"])
     p_queue.add_argument("--topic", default="all", help="Filter by topic group slug (e.g. work-projects, finance-bills, all)")
     p_queue.add_argument("--limit", type=int, default=30)
@@ -658,6 +673,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_fb.add_argument("--limit", type=int, default=40)
     p_fb.add_argument("--json", action="store_true")
     p_fb.set_defaults(func=cmd_feedback)
+
+    p_cal = sub.add_parser(
+        "calibrate-voice",
+        help="Sample recent Sent mail (read-only) to generate editable persona.md and starter contacts.yaml",
+    )
+    p_cal.add_argument("--samples", type=int, default=36, help="Max diverse Sent emails to sample (default 36)")
+    p_cal.add_argument("--lookback-days", type=int, default=180, help="Sent lookback window in days (default 180)")
+    p_cal.add_argument("--dry-run", action="store_true", help="Preview summary without writing persona.md/contacts.yaml")
+    p_cal.set_defaults(func=cmd_calibrate_voice)
 
     p_doc = sub.add_parser("doctor", help="Check config, DB, IMAP accounts, Workspace OAuth, classifier, and Antigravity API")
     p_doc.add_argument("--skip-classifier-check", action="store_true", help="Skip live Gemini 4 health ping")

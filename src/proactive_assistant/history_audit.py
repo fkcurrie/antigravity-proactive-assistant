@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import secrets
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import getaddresses, parseaddr
@@ -790,26 +791,19 @@ def run_history_audit(
 
     active_eval = evaluator or GeminiHistoryAuditEvaluator(cfg)
     evaluated_now = 0
-    total_batches = (len(pending) + batch_size - 1) // batch_size if pending else 0
+    batches = [pending[idx : idx + batch_size] for idx in range(0, len(pending), batch_size)]
+    total_batches = len(batches)
     log.info(
         "Evaluating %d unseen deduped candidates across %d Gemini 4 batch(es)...",
         len(pending),
         total_batches,
     )
 
-    for b_idx, idx in enumerate(range(0, len(pending), batch_size), start=1):
-        batch = pending[idx : idx + batch_size]
-        log.info("Gemini 4 audit batch %d/%d (%d threads)...", b_idx, total_batches, len(batch))
-        try:
-            results = active_eval.evaluate_batch(batch, focus)
-        except Exception as exc:
-            errors.append(f"audit_batch[{idx}]: {type(exc).__name__}: {exc}")
-            continue
-
+    def _persist_batch(batch: list[AuditCandidate], results: dict[str, HistoryAuditAssessment]) -> int:
+        saved = 0
         for c in batch:
             key = candidate_key(c)
             ass = results.get(key)
-            # Compute fallback deterministic topic
             stub_item = ActionItem(
                 source=SourceKind.EMAIL,
                 account=c.account_email,
@@ -818,7 +812,11 @@ def run_history_audit(
                 title=c.subject,
                 summary=c.body_preview[:200],
                 recommended_action="audit",
-                context={"sender_email": c.counterparty_email, "subject": c.subject, "body_preview": c.body_preview},
+                context={
+                    "sender_email": c.counterparty_email,
+                    "subject": c.subject,
+                    "body_preview": c.body_preview,
+                },
             )
             det_topic = classify_topic_deterministic(stub_item, cfg)
             allowed_topics = set(cfg.scanner.allowed_topic_slugs())
@@ -848,7 +846,42 @@ def run_history_audit(
                 suggested_angle=ass.suggested_angle if ass else "",
                 snippet=c.body_preview[:400],
             )
-            evaluated_now += 1
+            saved += 1
+        return saved
+
+    max_workers = 1 if evaluator is not None else min(4, max(1, total_batches))
+    if max_workers == 1:
+        for b_idx, batch in enumerate(batches, start=1):
+            log.info("Gemini 4 audit batch %d/%d (%d threads)...", b_idx, total_batches, len(batch))
+            try:
+                results = active_eval.evaluate_batch(batch, focus)
+            except Exception as exc:
+                errors.append(f"audit_batch[{b_idx}]: {type(exc).__name__}: {exc}")
+                continue
+            evaluated_now += _persist_batch(batch, results)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fut_map = {
+                pool.submit(active_eval.evaluate_batch, batch, focus): (b_idx, batch)
+                for b_idx, batch in enumerate(batches, start=1)
+            }
+            done_batches = 0
+            for fut in as_completed(fut_map):
+                b_idx, batch = fut_map[fut]
+                done_batches += 1
+                try:
+                    results = fut.result()
+                except Exception as exc:
+                    errors.append(f"audit_batch[{b_idx}]: {type(exc).__name__}: {exc}")
+                    continue
+                evaluated_now += _persist_batch(batch, results)
+                log.info(
+                    "Completed Gemini 4 batch %d/%d (id=%d, checkpointed=%d)",
+                    done_batches,
+                    total_batches,
+                    b_idx,
+                    evaluated_now,
+                )
 
     actionable_rows = store.list_history_audit_items(run_key, actionable_only=True, limit=500)
     all_rows = store.list_history_audit_items(run_key, actionable_only=False, limit=5000)

@@ -633,7 +633,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Audit focus profile (default: obligations)",
     )
     p_audit.add_argument("--max-candidates", type=int, default=900, help="Max screened candidates per account")
-    p_audit.add_argument("--batch-size", type=int, default=20, help="Gemini 4 classification batch size")
+    p_audit.add_argument("--batch-size", type=int, default=10, help="Gemini 4 classification batch size")
     p_audit.add_argument("--output", help="Custom output path for the Markdown report")
     p_audit.set_defaults(func=cmd_audit_history)
 
